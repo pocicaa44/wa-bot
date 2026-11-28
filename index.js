@@ -4,16 +4,20 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   Browsers,
   downloadMediaMessage,
-  jidNormalizedUser
+  proto
 } = require('@whiskeysockets/baileys');
-const pino = require('pino');
 const sharp = require('sharp');
-const WebP = require('node-webpmux');
-const qrcode = require('qrcode-terminal');
+const {
+  config,
+  logger,
+  ensureDirSync,
+  unwrapMessage,
+  extractQuotedKey,
+  addStickerMetadata
+} = require('./lib/config');
 const {
   parseVStickerCommand,
   handleVSticker,
@@ -21,44 +25,78 @@ const {
 } = require('./lib/videoSticker');
 const {
   initSeenJids,
-  isFirstTimeFromJid,
+  flushSeenJids,
+  recordIncomingMessage,
+  recordOutgoingMessage,
   archiveChat,
-  deleteMediaBatch,
+  flushPendingHygiene,
+  ensureAppStateKey,
+  cancelAppStateSync,
+  startCleanupScheduler,
+  stopCleanupScheduler,
   resetAppStateWarning
 } = require('./lib/chatHygiene');
 
-if (!fs.existsSync('./tmp')) {
-  fs.mkdirSync('./tmp', { recursive: true });
-}
+ensureDirSync(config.tmpDir);
 
-const config = {
-  authMethod: process.env.AUTH_METHOD || '',
-  phoneNumber: process.env.PHONE_NUMBER || '',
-  sessionDir: './auth_info',
-  stickerQuality: 80,
-  stickerSize: 512,
-  packName: process.env.PACK_NAME || 'sm1',
-  packPublisher: process.env.PACK_PUBLISHER || '@imagoodppl',
-  maxChatsPerMinute: Number(process.env.MAX_CHATS_PER_MINUTE) || 20
-};
+const HELP_MESSAGE = [
+  '*WHATSAPP STICKER BOT*',
+  '─────────────────────',
+  'Ubah gambar dan video menjadi stiker WhatsApp secara otomatis.',
+  '',
+  '*PERINTAH UTAMA*',
+  '• */sticker* (atau */stiker*)',
+  '  Kirim atau balas gambar untuk stiker statis, atau balas video untuk stiker dari frame pertama.',
+  '',
+  '• */vsticker* `[detik]`',
+  '  Balas video/GIF untuk stiker bergerak.',
+  '  _Durasi: 1-10 detik (default 10 detik), maks 16 MB._',
+  '',
+  '*UTILITAS*',
+  '• */help* — Tampilkan menu bantuan ini.',
+  '• */status* — Cek status kesiapan bot.'
+].join('\n');
 
-const helpMessage = `*LIST COMMAND*
-- *.sticker* : kirim gambar/video atau balas media dengan *.sticker* untuk stiker statis
-- *.vsticker* : balas video dengan *.vsticker* [detik] untuk stiker video
-- *.help* : tampilkan menu bantuan
-- *.status* : tampilkan status bot`;
+const FALLBACK_MESSAGE = 'Maaf saya tidak mengerti, gunakan `/help` untuk melihat bantuan.';
 
-const fallbackMessage = 'Maaf saya tidak mengerti, gunakan `.help` untuk melihat bantuan.';
-
-const logger = pino({ level: 'silent' });
 let chosenAuthMethod = config.authMethod;
 let chosenPhoneNumber = '';
 let pairingRequested = false;
 let reconnectAttempts = 0;
-let isConnected = false;
+let isCleaned = false;
+let activeSock = null;
+let saveCredsFn = null;
 
-const messageQueue = [];
-let isProcessingQueue = false;
+function createRetryCache(ttlMs = 60 * 60 * 1000) {
+  const store = new Map();
+  return {
+    get(key) {
+      const entry = store.get(key);
+      if (!entry) return undefined;
+      if (Date.now() > entry.expiresAt) {
+        store.delete(key);
+        return undefined;
+      }
+      return entry.value;
+    },
+    set(key, value) {
+      store.set(key, { value, expiresAt: Date.now() + ttlMs });
+    },
+    del(key) {
+      store.delete(key);
+    },
+    flushAll() {
+      store.clear();
+    }
+  };
+}
+
+const msgRetryCounterCache = createRetryCache();
+
+const jidQueues = new Map();
+const activeJids = new Set();
+let activeWorkers = 0;
+const pendingJids = [];
 const processedTimestamps = [];
 
 function checkRateLimit() {
@@ -74,283 +112,219 @@ function checkRateLimit() {
   return true;
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function enqueueMessage(sock, msg) {
+  const jid = msg?.key?.remoteJid;
+  if (!jid) return;
+
+  let queue = jidQueues.get(jid);
+  if (!queue) {
+    queue = [];
+    jidQueues.set(jid, queue);
+  }
+  queue.push(msg);
+
+  if (!activeJids.has(jid) && !pendingJids.includes(jid)) {
+    pendingJids.push(jid);
+  }
+  drainScheduler(sock);
 }
 
-function getRandomDelay(min, max) {
-  return Math.floor(Math.random() * (max - min + 1)) + min;
+function drainScheduler(sock) {
+  while (activeWorkers < config.maxConcurrentChats && pendingJids.length > 0) {
+    const jid = pendingJids.shift();
+    if (!jid || activeJids.has(jid)) continue;
+
+    activeJids.add(jid);
+    activeWorkers++;
+    void processJidQueue(sock, jid);
+  }
 }
 
-async function simulateTyping(sock, jid, minMs = 1000, maxMs = 2500) {
+async function processJidQueue(sock, jid) {
   try {
-    await sock.sendPresenceUpdate('composing', jid);
-    await sleep(getRandomDelay(minMs, maxMs));
-    await sock.sendPresenceUpdate('paused', jid);
+    const queue = jidQueues.get(jid);
+    while (queue && queue.length > 0) {
+      const msg = queue.shift();
+      try {
+        await handleMessage(sock, msg);
+      } catch (err) {
+        console.error(`[Queue] Error handling message for ${jid}:`, err.message);
+      }
+    }
+  } finally {
+    const remaining = jidQueues.get(jid);
+    if (!remaining || remaining.length === 0) {
+      jidQueues.delete(jid);
+    } else if (!pendingJids.includes(jid)) {
+      pendingJids.push(jid);
+    }
+    activeJids.delete(jid);
+    activeWorkers--;
+    drainScheduler(sock);
+  }
+}
+
+async function setPresenceSafe(sock, jid, state) {
+  try {
+    await sock.sendPresenceUpdate(state, jid);
   } catch {
     // non-fatal
   }
 }
 
-async function markAsRead(sock, keys) {
-  try {
-    await sock.readMessages(keys);
-  } catch {
-    // non-fatal
-  }
-}
-
-async function processQueue(sock) {
-  if (isProcessingQueue) return;
-  isProcessingQueue = true;
-
-  while (messageQueue.length > 0) {
-    const msg = messageQueue.shift();
-    try {
-      await handleMessage(sock, msg);
-    } catch (err) {
-      console.error('Error handling message:', err.message);
-    }
-  }
-
-  isProcessingQueue = false;
-}
-
-function unwrapMessage(msg) {
-  if (!msg) return null;
-  if (msg.ephemeralMessage) return unwrapMessage(msg.ephemeralMessage.message);
-  if (msg.viewOnceMessage) return unwrapMessage(msg.viewOnceMessage.message);
-  if (msg.viewOnceMessageV2) return unwrapMessage(msg.viewOnceMessageV2.message);
-  if (msg.documentWithCaptionMessage) return unwrapMessage(msg.documentWithCaptionMessage.message);
-  return msg;
-}
-
-async function handleMessage(sock, msg) {
-  try {
-    // Guard minimal
-    if (!msg.message) return;
-    if (msg.key.fromMe) return;
-
-    const jid = msg.key.remoteJid;
-    if (!jid) return;
-    if (jid.endsWith('@g.us')) return;
-    if (jid === 'status@broadcast' || jid.endsWith('@broadcast')) return;
-
-    // ===== AUTO-ARCHIVE DI SINI (BARIS PALING AWAL) =====
-    try {
-      const isFirst = await isFirstTimeFromJid(jid);
-      console.log(`[autoArchive] JID ${jid} isFirst=${isFirst}`);
-      if (isFirst) {
-        await archiveChat(sock, jid);
-      }
-    } catch (e) {
-      console.warn('[autoArchive] error:', e.message);
-    }
-    // =====================================================
-
-    const content = unwrapMessage(msg.message);
-    if (!content) return;
-
-    if (!checkRateLimit()) {
-      console.log(`[RateLimit] Batas ${config.maxChatsPerMinute} chat/menit tercapai. Pesan ${msg.key.id} diabaikan.`);
-      return;
-    }
-
-    await markAsRead(sock, [msg.key]);
-
-    const rawText = content.conversation || content.extendedTextMessage?.text || content.imageMessage?.caption || content.videoMessage?.caption || '';
-    const text = rawText.trim().toLowerCase();
-    const isStickerCommand = text === '.sticker' || text === '.stiker';
-    const isVStickerCommand = text.startsWith('.vsticker');
-
-    const quotedContent = unwrapMessage(content.extendedTextMessage?.contextInfo?.quotedMessage);
-    const targetVideoMsg = quotedContent?.videoMessage || content.videoMessage;
-    const targetImageMsg = content.imageMessage || quotedContent?.imageMessage;
-
-    if (isVStickerCommand) {
-      const parsed = parseVStickerCommand(rawText);
-      if (!parsed.valid) {
-        await sock.sendMessage(jid, { text: parsed.error }, { quoted: msg });
-        return;
-      }
-
-      const quotedMedia = quotedContent || (content.videoMessage || content.imageMessage ? content : null);
-      if (!quotedMedia) {
-        await sock.sendMessage(jid, { text: '❌ Balas sebuah video dengan .vsticker' }, { quoted: msg });
-        return;
-      }
-
-      try {
-        const sentMedia = await handleVSticker(sock, msg, jid, quotedMedia, parsed.duration, parsed.warning);
-        if (sentMedia) {
-          const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-          const quotedMediaKey = contextInfo?.stanzaId ? {
-            remoteJid: jid,
-            fromMe: contextInfo.participant === sock.user?.id,
-            id: contextInfo.stanzaId,
-            participant: contextInfo.participant
-          } : null;
-          const keysToDelete = [msg.key, quotedMediaKey, sentMedia?.key].filter(Boolean);
-          await deleteMediaBatch(sock, jid, keysToDelete);
-        }
-      } catch (err) {
-        console.error('[vsticker] Error tidak terduga pada handleVSticker:', err.message);
-      }
-      return;
-    }
-
-    if (isStickerCommand) {
-      if (targetVideoMsg) {
-        try {
-          const sentMedia = await handleStaticStickerFromVideo(sock, msg, jid, quotedContent || (content.videoMessage ? content : null));
-          if (sentMedia) {
-            const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-            const quotedMediaKey = contextInfo?.stanzaId ? {
-              remoteJid: jid,
-              fromMe: contextInfo.participant === sock.user?.id,
-              id: contextInfo.stanzaId,
-              participant: contextInfo.participant
-            } : null;
-            const keysToDelete = [msg.key, quotedMediaKey, sentMedia?.key].filter(Boolean);
-            await deleteMediaBatch(sock, jid, keysToDelete);
-          }
-        } catch (err) {
-          console.error('[vsticker] Error tidak terduga pada handleStaticStickerFromVideo:', err.message);
-        }
-        return;
-      }
-
-      if (targetImageMsg) {
-        try {
-          const downloadTarget = content.imageMessage
-            ? { key: msg.key, message: { imageMessage: content.imageMessage } }
-            : {
-                key: {
-                  remoteJid: jid,
-                  id: content.extendedTextMessage?.contextInfo?.stanzaId,
-                  participant: content.extendedTextMessage?.contextInfo?.participant
-                },
-                message: { imageMessage: quotedContent.imageMessage }
-              };
-
-          const buffer = await downloadMediaMessage(
-            downloadTarget,
-            'buffer',
-            {},
-            { logger, reuploadRequest: sock.updateMediaMessage }
-          );
-          const sticker = await convertToSticker(buffer);
-
-          await simulateTyping(sock, jid, 1500, 2500);
-          const sentMsg = await sock.sendMessage(jid, { sticker });
-
-          const contextInfo = msg.message?.extendedTextMessage?.contextInfo;
-          const quotedMediaKey = contextInfo?.stanzaId ? {
-            remoteJid: jid,
-            fromMe: contextInfo.participant === sock.user?.id,
-            id: contextInfo.stanzaId,
-            participant: contextInfo.participant
-          } : (downloadTarget.key && downloadTarget.key.id !== msg.key?.id ? downloadTarget.key : null);
-
-          const keysToDelete = [msg.key, quotedMediaKey, sentMsg?.key].filter(Boolean);
-          await deleteMediaBatch(sock, jid, keysToDelete);
-        } catch (err) {
-          console.error('Failed to create sticker:', err.message);
-          try {
-            await simulateTyping(sock, jid, 500, 1000);
-            await sock.sendMessage(jid, { text: 'failed' }, { quoted: msg });
-          } catch (sendErr) {
-            console.error('Failed to send error notification:', sendErr.message);
-          }
-        }
-        return;
-      }
-
-      await sock.sendMessage(
-        jid,
-        { text: '❌ Balas sebuah video atau gambar dengan perintah ini.' },
-        { quoted: msg }
-      );
-      return;
-    }
-
-    if (content.imageMessage) {
-      try {
-        await simulateTyping(sock, jid, 800, 1500);
-        await sock.sendMessage(jid, { text: 'Kirim gambar dengan caption .sticker untuk membuat stiker, atau gunakan .help untuk melihat bantuan.' }, { quoted: msg });
-      } catch (err) {
-        console.error('Failed to send image fallback reply:', err.message);
-      }
-      return;
-    }
-
-    if (text === '.help') {
-      try {
-        await simulateTyping(sock, jid, 800, 1500);
-        await sock.sendMessage(jid, { text: helpMessage }, { quoted: msg });
-      } catch (err) {
-        console.error('Failed to send help reply:', err.message);
-      }
-      return;
-    }
-
-    if (text === '.status') {
-      try {
-        await simulateTyping(sock, jid, 500, 1000);
-        await sock.sendMessage(jid, { text: 'ready' }, { quoted: msg });
-      } catch (err) {
-        console.error('Failed to send status reply:', err.message);
-      }
-      return;
-    }
-
-    if (rawText) {
-      try {
-        await simulateTyping(sock, jid, 800, 1500);
-        await sock.sendMessage(jid, { text: fallbackMessage }, { quoted: msg });
-      } catch (err) {
-        console.error('Failed to send fallback reply:', err.message);
-      }
-    }
-  } catch (err) {
-    console.error('[handleMessage] error:', err);
-  }
-}
-
-async function addStickerMetadata(webpBuffer) {
-  const metadata = {
-    'sticker-pack-name': config.packName,
-    'sticker-pack-publisher': config.packPublisher
-  };
-  const data = JSON.stringify(metadata);
-  const exif = Buffer.concat([
-    Buffer.from([
-      0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x41, 0x57, 0x07, 0x00, 0x00, 0x00, 0x00,
-      0x00, 0x16, 0x00, 0x00, 0x00
-    ]),
-    Buffer.from(data, 'utf-8')
-  ]);
-  exif.writeUIntLE(Buffer.byteLength(data, 'utf-8'), 14, 4);
-
-  const img = new WebP.Image();
-  await img.load(webpBuffer);
-  img.exif = exif;
-  return img.save(null);
+async function sendTrackedReply(sock, jid, content, quotedMsg) {
+  const sent = await sock.sendMessage(jid, content, quotedMsg ? { quoted: quotedMsg } : undefined);
+  if (sent) recordOutgoingMessage(jid, sent);
+  return sent;
 }
 
 async function convertToSticker(buffer) {
   const webpBuffer = await sharp(buffer)
     .rotate()
-    .resize(config.stickerSize, config.stickerSize, {
-      fit: 'fill'
-    })
+    .resize(config.stickerSize, config.stickerSize, { fit: 'fill' })
     .webp({ quality: config.stickerQuality })
     .toBuffer();
 
   return addStickerMetadata(webpBuffer);
 }
 
-async function prompt(questionText) {
+async function handleVStickerCommand(sock, msg, jid, rawText, content, quotedContent) {
+  const parsed = parseVStickerCommand(rawText);
+  if (!parsed.valid) {
+    return sendTrackedReply(sock, jid, { text: parsed.error }, msg);
+  }
+
+  const quotedMedia = quotedContent || (content.videoMessage || content.imageMessage ? content : null);
+  const sent = await handleVSticker(sock, msg, jid, quotedMedia, parsed.duration, parsed.warning);
+  if (sent) recordOutgoingMessage(jid, sent);
+  return sent;
+}
+
+async function handleImageSticker(sock, msg, jid, content, quotedContent, quotedKey) {
+  const downloadTarget = content.imageMessage
+    ? { key: msg.key, message: { imageMessage: content.imageMessage } }
+    : {
+        key: {
+          remoteJid: jid,
+          id: quotedKey?.id,
+          participant: quotedKey?.participant
+        },
+        message: { imageMessage: quotedContent.imageMessage }
+      };
+
+  try {
+    const buffer = await downloadMediaMessage(
+      downloadTarget,
+      'buffer',
+      {},
+      { logger, reuploadRequest: sock.updateMediaMessage }
+    );
+    const sticker = await convertToSticker(buffer);
+    return await sendTrackedReply(sock, jid, { sticker });
+  } catch (err) {
+    console.error('Failed to create sticker:', err.message);
+    try {
+      return await sendTrackedReply(sock, jid, { text: 'failed' }, msg);
+    } catch (sendErr) {
+      console.error('Failed to send error notification:', sendErr.message);
+      return null;
+    }
+  }
+}
+
+async function handleStickerCommand(sock, msg, jid, content, quotedContent, quotedKey) {
+  const targetVideoMsg = quotedContent?.videoMessage || content.videoMessage;
+  if (targetVideoMsg) {
+    const mediaScope = quotedContent || (content.videoMessage ? content : null);
+    const sent = await handleStaticStickerFromVideo(sock, msg, jid, mediaScope);
+    if (sent) recordOutgoingMessage(jid, sent);
+    return sent;
+  }
+
+  const targetImageMsg = content.imageMessage || quotedContent?.imageMessage;
+  if (targetImageMsg) {
+    return handleImageSticker(sock, msg, jid, content, quotedContent, quotedKey);
+  }
+
+  return sendTrackedReply(
+    sock,
+    jid,
+    { text: 'Balas sebuah video atau gambar dengan perintah ini.' },
+    msg
+  );
+}
+
+async function handleMessage(sock, msg) {
+  if (!msg.message || msg.key.fromMe) return;
+
+  const jid = msg.key.remoteJid;
+  if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast' || jid.endsWith('@broadcast')) {
+    return;
+  }
+
+  const needsArchive = recordIncomingMessage(jid, msg);
+  if (needsArchive) {
+    void archiveChat(sock, jid, msg);
+  }
+
+  const content = unwrapMessage(msg.message);
+  if (!content) return;
+
+  if (!checkRateLimit()) {
+    console.log(`[RateLimit] Batas ${config.maxChatsPerMinute} chat/menit tercapai. Pesan ${msg.key.id} diabaikan.`);
+    return;
+  }
+
+  void sock.readMessages([msg.key]).catch(() => {});
+
+  const rawText =
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    content.imageMessage?.caption ||
+    content.videoMessage?.caption ||
+    '';
+  const text = rawText.trim().toLowerCase();
+
+  const isVSticker = text.startsWith('/vsticker');
+  const isSticker = text === '/sticker' || text === '/stiker';
+  const isHelp = text === '/help';
+  const isStatus = text === '/status';
+  const isCommand = isVSticker || isSticker || isHelp || isStatus;
+
+  const quotedContent = unwrapMessage(content.extendedTextMessage?.contextInfo?.quotedMessage);
+  const quotedKey = extractQuotedKey(msg, jid, sock.user?.id);
+
+  if (isCommand) {
+    void setPresenceSafe(sock, jid, 'composing');
+  }
+
+  try {
+    if (isVSticker) {
+      await handleVStickerCommand(sock, msg, jid, rawText, content, quotedContent);
+    } else if (isSticker) {
+      await handleStickerCommand(sock, msg, jid, content, quotedContent, quotedKey);
+    } else if (isHelp) {
+      await sendTrackedReply(sock, jid, { text: HELP_MESSAGE }, msg);
+    } else if (isStatus) {
+      await sendTrackedReply(sock, jid, { text: 'ready' }, msg);
+    } else if (content.imageMessage) {
+      await sendTrackedReply(
+        sock,
+        jid,
+        { text: 'Kirim gambar dengan caption /sticker untuk membuat stiker, atau gunakan /help untuk melihat bantuan.' },
+        msg
+      );
+    } else if (rawText) {
+      await sendTrackedReply(sock, jid, { text: FALLBACK_MESSAGE }, msg);
+    }
+  } finally {
+    if (isCommand) {
+      void setPresenceSafe(sock, jid, 'paused');
+    }
+  }
+}
+
+function prompt(questionText) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   return new Promise((resolve) => {
     rl.question(questionText, (ans) => {
@@ -383,8 +357,6 @@ async function getPhoneNumber() {
   return chosenPhoneNumber;
 }
 
-let isCleaned = false;
-
 async function startBot() {
   if (!isCleaned && (process.argv.includes('--clean') || process.argv.includes('--reset'))) {
     isCleaned = true;
@@ -395,6 +367,7 @@ async function startBot() {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(config.sessionDir);
+  saveCredsFn = saveCreds;
 
   if (!state.creds.me?.id && state.creds.signalIdentities?.[0]?.identifier?.name) {
     state.creds.me = { id: state.creds.signalIdentities[0].identifier.name };
@@ -402,19 +375,14 @@ async function startBot() {
   }
 
   const isLinked = Boolean(state.creds.registered || state.creds.account);
-
   if (!isLinked) {
     if (state.creds.me && !state.creds.account && !state.creds.registered) {
       delete state.creds.me;
       delete state.creds.pairingCode;
       await saveCreds();
     }
-    if (!chosenAuthMethod) {
-      await selectAuthMethod();
-    }
-    if (chosenAuthMethod === 'pairing' && !chosenPhoneNumber) {
-      await getPhoneNumber();
-    }
+    if (!chosenAuthMethod) await selectAuthMethod();
+    if (chosenAuthMethod === 'pairing' && !chosenPhoneNumber) await getPhoneNumber();
   }
 
   const sock = makeWASocket({
@@ -425,27 +393,30 @@ async function startBot() {
     browser: Browsers.ubuntu('Chrome'),
     keepAliveIntervalMs: 30000,
     logger,
+    msgRetryCounterCache,
     generateHighQualityLinkPreview: false,
     syncFullHistory: false,
+    shouldSyncHistoryMessage: ({ syncType }) => syncType !== proto.HistorySync.HistorySyncType.FULL,
     markOnlineOnConnect: false,
     connectTimeoutMs: 60000,
     defaultQueryTimeoutMs: 60000
   });
+  activeSock = sock;
 
   sock.ev.on('creds.update', (update) => {
     Object.assign(state.creds, update);
     saveCreds();
     if (update.myAppStateKeyId) {
       resetAppStateWarning();
-      console.log(`[Privacy] Sukses! myAppStateKeyId berhasil disinkronkan dari WhatsApp.`);
+      console.log('[Privacy] myAppStateKeyId tersinkronisasi.');
+      void flushPendingHygiene(sock);
     }
   });
 
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr && !isLinked) {
       if (chosenAuthMethod === 'qr') {
+        const qrcode = require('qrcode-terminal');
         console.log('Scan QR berikut dengan WhatsApp:');
         qrcode.generate(qr, { small: true });
       } else if (chosenAuthMethod === 'pairing' && chosenPhoneNumber && !pairingRequested) {
@@ -463,7 +434,8 @@ async function startBot() {
 
     if (connection === 'close') {
       pairingRequested = false;
-      isConnected = false;
+      cancelAppStateSync();
+      stopCleanupScheduler();
 
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
@@ -481,29 +453,47 @@ async function startBot() {
     } else if (connection === 'open') {
       pairingRequested = false;
       reconnectAttempts = 0;
-      isConnected = true;
       console.log('Bot connected successfully.');
 
       await initSeenJids();
+      void ensureAppStateKey(sock, state, saveCreds);
+      startCleanupScheduler(sock);
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  sock.ev.on('messages.upsert', ({ messages, type }) => {
     if (type !== 'notify') return;
-
     for (const msg of messages) {
-      messageQueue.push(msg);
+      enqueueMessage(sock, msg);
     }
-    processQueue(sock);
   });
 }
+
+async function shutdown(signal) {
+  console.log(`Shutting down (${signal})...`);
+  cancelAppStateSync();
+  stopCleanupScheduler();
+  try {
+    activeSock?.end();
+  } catch {
+    // non-fatal
+  }
+  if (typeof saveCredsFn === 'function') {
+    await saveCredsFn().catch(() => {});
+  }
+  await flushSeenJids();
+  process.exit(0);
+}
+
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
 
 process.on('uncaughtException', (err) => {
   console.error('Uncaught exception:', err.message);
 });
 
 process.on('unhandledRejection', (err) => {
-  console.error('Unhandled rejection:', err.message || err);
+  console.error('Unhandled rejection:', err?.message || err);
 });
 
 startBot().catch((err) => {
