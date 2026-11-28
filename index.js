@@ -7,6 +7,7 @@ const {
   makeCacheableSignalKeyStore,
   Browsers,
   downloadMediaMessage,
+  DEFAULT_CONNECTION_CONFIG,
   proto
 } = require('@whiskeysockets/baileys');
 const sharp = require('sharp');
@@ -92,6 +93,33 @@ function createRetryCache(ttlMs = 60 * 60 * 1000) {
 }
 
 const msgRetryCounterCache = createRetryCache();
+
+function createResilientSignalRepository(auth, maxFailures = 3) {
+  const repo = DEFAULT_CONNECTION_CONFIG.makeSignalRepository(auth);
+  const failures = new Map();
+
+  return {
+    ...repo,
+    async decryptMessage(params) {
+      const addr = repo.jidToSignalProtocolAddress(params.jid);
+      try {
+        const result = await repo.decryptMessage(params);
+        failures.delete(addr);
+        return result;
+      } catch (err) {
+        const count = (failures.get(addr) || 0) + 1;
+        if (count >= maxFailures) {
+          failures.delete(addr);
+          await auth.keys.set({ session: { [addr]: null } }).catch(() => {});
+          console.warn(`[Signal] Reset sesi korup untuk ${addr} setelah ${count}x gagal dekripsi.`);
+        } else {
+          failures.set(addr, count);
+        }
+        throw err;
+      }
+    }
+  };
+}
 
 const jidQueues = new Map();
 const activeJids = new Set();
@@ -394,6 +422,7 @@ async function startBot() {
     keepAliveIntervalMs: 30000,
     logger,
     msgRetryCounterCache,
+    makeSignalRepository: createResilientSignalRepository,
     generateHighQualityLinkPreview: false,
     syncFullHistory: false,
     shouldSyncHistoryMessage: ({ syncType }) => syncType !== proto.HistorySync.HistorySyncType.FULL,

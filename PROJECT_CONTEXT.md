@@ -67,7 +67,7 @@ whatsapp_bot/
 - **Shared Helpers:** `logger`, `sleep`, `getRandomDelay`, `ensureDirSync`, iterative `unwrapMessage`, `extractQuotedKey`, and `addStickerMetadata` (pre-allocated static EXIF header).
 
 ### `index.js`
-- **Connection & Auth (`startBot`):** Supports `--clean` / `--reset` CLI flags to wipe `auth_info/`. Handles `creds.update` and `connection.update` (QR/pairing code, reconnect backoff `5s..60s` on non-`loggedOut` disconnects).
+- **Connection & Auth (`startBot`, `createResilientSignalRepository`):** Supports `--clean` / `--reset` CLI flags to wipe `auth_info/`. Handles `creds.update` and `connection.update` (QR/pairing code, reconnect backoff `5s..60s` on non-`loggedOut` disconnects). Wraps `DEFAULT_CONNECTION_CONFIG.makeSignalRepository` to auto-reset a peer's Signal session after 3 consecutive decryption failures (`Bad MAC` / `SessionError`) so Baileys retry negotiates a fresh PreKey session.
 - **Per-JID Scheduler (`enqueueMessage`, `drainScheduler`, `processJidQueue`):** Runs up to `maxConcurrentChats` chats concurrently without cross-chat head-of-line blocking.
 - **Message Pipeline (`handleMessage`):**
   - Guards: ignores empty messages, `fromMe`, groups (`@g.us`), broadcasts.
