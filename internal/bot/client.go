@@ -1,0 +1,551 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/appstate"
+	"go.mau.fi/whatsmeow/proto/waCompanionReg"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+	_ "modernc.org/sqlite"
+
+	"whatsapp-sticker-bot/internal/config"
+	"whatsapp-sticker-bot/internal/hygiene"
+	"whatsapp-sticker-bot/internal/media"
+	"whatsapp-sticker-bot/internal/monitor"
+	"whatsapp-sticker-bot/internal/outbox"
+	"whatsapp-sticker-bot/internal/ratelimit"
+	"whatsapp-sticker-bot/internal/scheduler"
+)
+
+type App struct {
+	cfg       config.Config
+	container *sqlstore.Container
+	client    *whatsmeow.Client
+	hygiene   *hygiene.Manager
+	handler   *Handler
+	mediaProc *media.Processor
+	outbox    *outbox.Queue
+	monitor   *monitor.Monitor
+	scheduler *scheduler.Scheduler[*events.Message]
+
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopping atomic.Bool
+	mu       sync.Mutex
+}
+
+func CleanSessionDB(dbPath string) error {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func NewSQLiteContainer(ctx context.Context, dbPath, logLevel string) (*sqlstore.Container, error) {
+	if err := config.EnsureDir(filepath.Dir(dbPath)); err != nil {
+		return nil, fmt.Errorf("create session directory: %w", err)
+	}
+
+	var dbLog waLog.Logger = waLog.Noop
+	if logLevel != "" && logLevel != "SILENT" {
+		dbLog = waLog.Stdout("Database", logLevel, false)
+	}
+
+	dsn := fmt.Sprintf(
+		"file:%s?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)",
+		filepath.ToSlash(dbPath),
+	)
+	container, err := sqlstore.New(ctx, "sqlite", dsn, dbLog)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite session store: %w", err)
+	}
+	return container, nil
+}
+
+func NewApp(parentCtx context.Context, cfg config.Config, cleanSession bool) (*App, error) {
+	if err := config.EnsureDir(cfg.TmpDir); err != nil {
+		return nil, fmt.Errorf("ensure tmp dir: %w", err)
+	}
+	if err := config.EnsureDir(cfg.DataDir); err != nil {
+		return nil, fmt.Errorf("ensure data dir: %w", err)
+	}
+	if cleaned := config.CleanTmpDir(cfg.TmpDir); cleaned > 0 {
+		log.Printf("[Startup] Removed %d stale temporary file(s) from %s", cleaned, cfg.TmpDir)
+	}
+	if cfg.GoMemoryLimitMB > 0 {
+		limitBytes := cfg.GoMemoryLimitMB * 1024 * 1024
+		debug.SetMemoryLimit(limitBytes)
+		log.Printf("[Runtime] Go soft memory limit set to %d MB", cfg.GoMemoryLimitMB)
+	}
+
+	if cleanSession {
+		if err := CleanSessionDB(cfg.SessionDBPath); err != nil {
+			return nil, fmt.Errorf("clean session db: %w", err)
+		}
+		log.Printf("[Auth] Sesi %s berhasil dibersihkan.", cfg.SessionDBPath)
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+
+	store.DeviceProps.Os = proto.String("Ubuntu")
+	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
+
+	container, err := NewSQLiteContainer(ctx, cfg.SessionDBPath, cfg.WALogLevel)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	deviceStore, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		_ = container.Close()
+		cancel()
+		return nil, fmt.Errorf("get first device: %w", err)
+	}
+
+	var clientLog waLog.Logger = waLog.Noop
+	if cfg.WALogLevel != "" && cfg.WALogLevel != "SILENT" {
+		clientLog = waLog.Stdout("Client", cfg.WALogLevel, false)
+	}
+
+	client := whatsmeow.NewClient(deviceStore, clientLog)
+	client.EnableAutoReconnect = true
+	client.InitialAutoReconnect = true
+	client.AutoTrustIdentity = true
+
+	sendQueue := outbox.New(outbox.Config{
+		Workers:      cfg.MessageSendWorkers,
+		MaxQueueSize: cfg.MessageQueueMaxSize,
+		SendDelay:    cfg.MessageSendDelay,
+		MaxRetries:   cfg.MessageMaxRetries,
+		IDGenerator:  client.GenerateMessageID,
+	})
+
+	waBackend := &waClientAdapter{
+		client:  client,
+		outbox:  sendQueue,
+		builder: NewSoundStickerBuilder(),
+		cfg:     cfg,
+	}
+	hStore := hygiene.NewStore(cfg.DataDir, cfg.SeenJIDsFile)
+	hMgr := hygiene.NewManager(hStore, waBackend, cfg.ChatRetention, cfg.CleanupInterval)
+	limiter := ratelimit.New(cfg.MaxChatsPerMinute, time.Minute)
+	mediaProc := media.NewProcessor(cfg)
+
+	handler := NewHandler(cfg, waBackend, mediaProc, hMgr, limiter)
+	sched := scheduler.NewBounded[*events.Message](cfg.MaxConcurrentChats, cfg.IncomingQueueMaxSize, func(_ string, evt *events.Message) {
+		handler.HandleMessage(ctx, evt)
+	})
+
+	resMon := monitor.New(cfg.ResourceMonitorEnabled, cfg.ResourceLogInterval, monitor.Sources{
+		MediaStats:    mediaProc.Stats,
+		OutboxStats:   sendQueue.Stats,
+		IncomingStats: sched.Stats,
+	})
+	mediaProc.SetMetricsHook(resMon.LogMediaOp)
+
+	app := &App{
+		cfg:       cfg,
+		container: container,
+		client:    client,
+		hygiene:   hMgr,
+		handler:   handler,
+		mediaProc: mediaProc,
+		outbox:    sendQueue,
+		monitor:   resMon,
+		scheduler: sched,
+		ctx:       ctx,
+		cancel:    cancel,
+	}
+
+	client.AddEventHandler(app.onEvent)
+	return app, nil
+}
+
+func (a *App) Start() error {
+	a.monitor.Start(a.ctx)
+	if a.client.Store.ID == nil {
+		return LinkDevice(a.ctx, a.client, a.cfg)
+	}
+	if err := a.client.Connect(); err != nil {
+		return fmt.Errorf("connect whatsapp client: %w", err)
+	}
+	return nil
+}
+
+func (a *App) Shutdown() {
+	a.stopping.Store(true)
+	a.hygiene.CancelAppStateSync()
+	a.hygiene.StopCleanupScheduler()
+
+	// Stop accepting new incoming work and cancel in-flight media processing cleanly.
+	a.scheduler.Close()
+	a.cancel()
+
+	mediaCtx, mediaCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := a.mediaProc.Close(mediaCtx); err != nil {
+		log.Printf("[Shutdown] Media worker pool shutdown timeout: %v", err)
+	}
+	mediaCancel()
+	a.scheduler.Wait()
+
+	// Drain queued outgoing replies briefly while WhatsApp socket is still connected.
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if err := a.outbox.Shutdown(drainCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("[Shutdown] Outbox shutdown: %v", err)
+	}
+	drainCancel()
+
+	a.monitor.LogNow()
+	a.monitor.Stop()
+
+	a.client.Disconnect()
+	a.handler.Close()
+	if err := a.hygiene.Flush(); err != nil {
+		log.Printf("[Hygiene] Gagal menyimpan state saat shutdown: %v", err)
+	}
+	config.CleanTmpDir(a.cfg.TmpDir)
+	if err := a.container.Close(); err != nil {
+		log.Printf("[Auth] Gagal menutup database sesi: %v", err)
+	}
+}
+
+func (a *App) onEvent(rawEvt any) {
+	switch evt := rawEvt.(type) {
+	case *events.Connected:
+		log.Printf("Bot connected successfully.")
+		if err := a.hygiene.Load(); err != nil {
+			log.Printf("[Hygiene] Gagal memuat seen_jids.json: %v", err)
+		}
+		go a.hygiene.EnsureAppStateKey(a.ctx)
+		a.hygiene.StartCleanupScheduler(a.ctx)
+
+	case *events.Disconnected:
+		a.hygiene.CancelAppStateSync()
+		a.hygiene.StopCleanupScheduler()
+		log.Printf("Connection closed. Auto-reconnect enabled.")
+
+	case *events.LoggedOut:
+		a.hygiene.CancelAppStateSync()
+		a.hygiene.StopCleanupScheduler()
+		log.Printf("Logged out. Perlu pairing ulang. (%s)", evt.PermanentDisconnectDescription())
+
+	case *events.StreamReplaced:
+		a.hygiene.CancelAppStateSync()
+		a.hygiene.StopCleanupScheduler()
+		log.Printf("Stream replaced by another session. Periksa instance bot lain.")
+
+	case *events.AppStateSyncComplete:
+		if evt.Name == appstate.WAPatchRegularLow || evt.Name == appstate.WAPatchRegularHigh {
+			a.hygiene.ResetAppStateWarning()
+			go a.hygiene.FlushPendingHygiene(a.ctx)
+		}
+
+	case *events.Message:
+		if a.stopping.Load() || evt.Message == nil || evt.Info.IsFromMe {
+			return
+		}
+		chat := evt.Info.Chat
+		if chat.IsEmpty() || evt.Info.IsGroup || chat.Server == types.BroadcastServer || chat.IsBroadcastList() {
+			return
+		}
+		a.scheduler.Enqueue(chat.String(), evt)
+	}
+}
+
+type waClientAdapter struct {
+	client     *whatsmeow.Client
+	outbox     *outbox.Queue
+	builder    *SoundStickerBuilder
+	cfg        config.Config
+	appStateMu sync.Mutex
+}
+
+func (w *waClientAdapter) HasAppStateKey(ctx context.Context) (bool, error) {
+	if w.client == nil || w.client.Store == nil || w.client.Store.AppStateKeys == nil {
+		return false, nil
+	}
+	keyID, err := w.client.Store.AppStateKeys.GetLatestAppStateSyncKeyID(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(keyID) > 0, nil
+}
+
+func (w *waClientAdapter) FetchAppState(ctx context.Context, name appstate.WAPatchName, fullSync, onlyIfNotSynced bool) error {
+	w.appStateMu.Lock()
+	defer w.appStateMu.Unlock()
+	return w.client.FetchAppState(ctx, name, fullSync, onlyIfNotSynced)
+}
+
+func (w *waClientAdapter) SendAppState(ctx context.Context, patch appstate.PatchInfo) error {
+	w.appStateMu.Lock()
+	defer w.appStateMu.Unlock()
+	return w.client.SendAppState(ctx, patch)
+}
+
+func (w *waClientAdapter) MarkRead(ctx context.Context, chat, sender types.JID, msgID types.MessageID) {
+	_ = w.client.MarkRead(ctx, []types.MessageID{msgID}, time.Now(), chat, sender)
+}
+
+func (w *waClientAdapter) SetPresence(ctx context.Context, chat types.JID, state types.ChatPresence) {
+	_ = w.client.SendChatPresence(ctx, chat, state, types.ChatPresenceMediaText)
+}
+
+func (w *waClientAdapter) SendReaction(ctx context.Context, chat, sender types.JID, msgID types.MessageID, reaction string) {
+	msg := w.client.BuildReaction(chat, sender, msgID, reaction)
+	if w.outbox == nil {
+		_, _ = w.client.SendMessage(ctx, chat, msg)
+		return
+	}
+	_ = w.outbox.EnqueueAsync(chat.String(), "reaction", func(sendCtx context.Context, outID types.MessageID) (whatsmeow.SendResponse, error) {
+		return w.client.SendMessage(sendCtx, chat, msg, whatsmeow.SendRequestExtra{ID: outID})
+	})
+}
+
+func (w *waClientAdapter) SendText(ctx context.Context, chat types.JID, text string, quoted *events.Message) (*hygiene.MessageRef, error) {
+	var msg *waE2E.Message
+	if quoted != nil {
+		msg = &waE2E.Message{
+			ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+				Text:        proto.String(text),
+				ContextInfo: buildQuoteContext(quoted),
+			},
+		}
+	} else {
+		msg = &waE2E.Message{
+			Conversation: proto.String(text),
+		}
+	}
+
+	resp, err := w.sendQueuedMessage(ctx, chat, "text", msg)
+	if err != nil {
+		return nil, err
+	}
+	return sentRespToRef(chat, resp), nil
+}
+
+func (w *waClientAdapter) SendSticker(ctx context.Context, chat types.JID, webpBytes []byte, isAnimated bool, quoted *events.Message) (*hygiene.MessageRef, error) {
+	up, err := w.client.Upload(ctx, webpBytes, whatsmeow.MediaImage)
+	if err != nil {
+		return nil, err
+	}
+
+	sticker := &waE2E.StickerMessage{
+		URL:           proto.String(up.URL),
+		DirectPath:    proto.String(up.DirectPath),
+		MediaKey:      up.MediaKey,
+		FileEncSHA256: up.FileEncSHA256,
+		FileSHA256:    up.FileSHA256,
+		FileLength:    proto.Uint64(up.FileLength),
+		Mimetype:      proto.String("image/webp"),
+		Width:         proto.Uint32(512),
+		Height:        proto.Uint32(512),
+		IsAnimated:    proto.Bool(isAnimated),
+		StickerSentTS: proto.Int64(time.Now().UnixMilli()),
+	}
+	if quoted != nil {
+		sticker.ContextInfo = buildQuoteContext(quoted)
+	}
+
+	resp, err := w.sendQueuedMessage(ctx, chat, "sticker", &waE2E.Message{
+		StickerMessage: sticker,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return sentRespToRef(chat, resp), nil
+}
+
+func (w *waClientAdapter) SendSoundSticker(ctx context.Context, chat types.JID, assets *media.SoundStickerAssets, quoted *events.Message) (*hygiene.MessageRef, error) {
+	if err := media.ValidateSoundStickerAssets(assets, w.cfg.MaxSoundStickerWebPBytes, w.cfg.MaxSoundStickerAudioSize); err != nil {
+		return nil, fmt.Errorf("validate sound sticker assets: %w", err)
+	}
+
+	var (
+		wg        sync.WaitGroup
+		visualUp  whatsmeow.UploadResponse
+		visualErr error
+		audioUp   whatsmeow.UploadResponse
+		audioErr  error
+	)
+
+	// Upload visual animated WebP and OGG/Opus audio as two separate encrypted WhatsApp media attachments.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		visualUp, visualErr = w.client.Upload(ctx, assets.WebPBytes, whatsmeow.MediaImage)
+	}()
+	go func() {
+		defer wg.Done()
+		audioUp, audioErr = w.client.Upload(ctx, assets.AudioBytes, whatsmeow.MediaAudio)
+	}()
+	wg.Wait()
+
+	if visualErr != nil {
+		return nil, fmt.Errorf("upload sound sticker visual: %w", visualErr)
+	}
+	if audioErr != nil {
+		return nil, fmt.Errorf("upload sound sticker audio: %w", audioErr)
+	}
+
+	builder := w.builder
+	if builder == nil {
+		builder = NewSoundStickerBuilder()
+	}
+	waMsg, err := builder.Build(SoundStickerBuildInput{
+		VisualUpload:  visualUp,
+		AudioUpload:   audioUp,
+		Width:         assets.Width,
+		Height:        assets.Height,
+		AudioSeconds:  assets.AudioSeconds,
+		AudioWaveform: assets.AudioWaveform,
+		Emojis:        assets.Emojis,
+		SoundSHA256:   assets.SoundSHA256,
+		Quoted:        quoted,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build sound sticker message: %w", err)
+	}
+
+	resp, err := w.sendQueuedMessage(ctx, chat, "sound_sticker", waMsg)
+	if err != nil {
+		return nil, err
+	}
+	log.Printf("[ssticker] Sent id=%s webp=%dB ogg=%dB dur=%ds wf=%dB visPath=%t audPath=%t",
+		resp.ID, len(assets.WebPBytes), len(assets.AudioBytes), assets.AudioSeconds,
+		len(assets.AudioWaveform), visualUp.DirectPath != "", audioUp.DirectPath != "",
+	)
+	return sentRespToRef(chat, resp), nil
+}
+
+func (w *waClientAdapter) sendQueuedMessage(ctx context.Context, chat types.JID, kind string, msg *waE2E.Message) (whatsmeow.SendResponse, error) {
+	if w.outbox == nil {
+		return w.client.SendMessage(ctx, chat, msg)
+	}
+	return w.outbox.Enqueue(ctx, chat.String(), kind, func(sendCtx context.Context, outID types.MessageID) (whatsmeow.SendResponse, error) {
+		return w.client.SendMessage(sendCtx, chat, msg, whatsmeow.SendRequestExtra{ID: outID})
+	})
+}
+
+func (w *waClientAdapter) DownloadImage(ctx context.Context, img *waE2E.ImageMessage) ([]byte, error) {
+	if img == nil {
+		return nil, errors.New("image message is nil")
+	}
+	return w.client.Download(ctx, img)
+}
+
+func (w *waClientAdapter) DownloadImageToFile(ctx context.Context, img *waE2E.ImageMessage, targetPath string, maxBytes int64) error {
+	if img == nil {
+		return media.NewUserError("Gagal mengunduh gambar. Coba kirim ulang.")
+	}
+	return w.downloadMediaToFile(ctx, img, img.GetFileLength(), targetPath, maxBytes, maxSizeMessage("Gambar", maxBytes), "Gagal mengunduh gambar. Coba kirim ulang.")
+}
+
+func (w *waClientAdapter) DownloadAudioToFile(ctx context.Context, aud *waE2E.AudioMessage, targetPath string, maxBytes int64) error {
+	if aud == nil {
+		return media.NewUserError("Gagal mengunduh audio. Coba kirim ulang.")
+	}
+	return w.downloadMediaToFile(ctx, aud, aud.GetFileLength(), targetPath, maxBytes, maxSizeMessage("Audio", maxBytes), "Gagal mengunduh audio. Coba kirim ulang.")
+}
+
+func (w *waClientAdapter) DownloadVideoToFile(ctx context.Context, vid *waE2E.VideoMessage, targetPath string, maxBytes int64) error {
+	if vid == nil {
+		return media.NewUserError("Gagal mengunduh media. Coba kirim ulang.")
+	}
+	return w.downloadMediaToFile(ctx, vid, vid.GetFileLength(), targetPath, maxBytes, maxSizeMessage("Video", maxBytes), "Gagal mengunduh media. Coba kirim ulang.")
+}
+
+func maxSizeMessage(label string, maxBytes int64) string {
+	mb := maxBytes / (1024 * 1024)
+	if mb <= 0 {
+		mb = config.DefaultMaxMediaSizeMB
+	}
+	return fmt.Sprintf("%s terlalu besar (maks %dMB).", label, mb)
+}
+
+func (w *waClientAdapter) downloadMediaToFile(
+	ctx context.Context,
+	msg whatsmeow.DownloadableMessage,
+	reportedLen uint64,
+	targetPath string,
+	maxBytes int64,
+	tooLargeMsg string,
+	failMsg string,
+) error {
+	if maxBytes > 0 && reportedLen > uint64(maxBytes) {
+		return media.NewUserError(tooLargeMsg)
+	}
+
+	f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		return media.NewUserError(failMsg)
+	}
+
+	dlErr := w.client.DownloadToFile(ctx, msg, f)
+	stat, statErr := f.Stat()
+	_ = f.Close()
+
+	if dlErr != nil {
+		media.SafeRemove(targetPath)
+		log.Printf("[media] Gagal mengunduh media: %v", dlErr)
+		return media.NewUserError(failMsg)
+	}
+	if statErr != nil {
+		media.SafeRemove(targetPath)
+		return media.NewUserError(failMsg)
+	}
+	if maxBytes > 0 && stat.Size() > maxBytes {
+		media.SafeRemove(targetPath)
+		return media.NewUserError(tooLargeMsg)
+	}
+	return nil
+}
+
+func buildQuoteContext(orig *events.Message) *waE2E.ContextInfo {
+	if orig == nil {
+		return nil
+	}
+	participant := orig.Info.Sender.ToNonAD().String()
+	return &waE2E.ContextInfo{
+		StanzaID:      proto.String(orig.Info.ID),
+		Participant:   proto.String(participant),
+		QuotedMessage: orig.Message,
+	}
+}
+
+func sentRespToRef(chat types.JID, resp whatsmeow.SendResponse) *hygiene.MessageRef {
+	if resp.ID == "" {
+		return nil
+	}
+	ts := resp.Timestamp.Unix()
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+	return &hygiene.MessageRef{
+		Key: hygiene.MessageKeyRef{
+			RemoteJID: chat.String(),
+			ID:        resp.ID,
+			FromMe:    true,
+		},
+		MessageTimestamp: ts,
+	}
+}

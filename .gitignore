@@ -1,5 +1,13 @@
-node_modules/
+# WhatsApp session & runtime state
 auth_info/
+data/
+tmp/
 logs/
 .env
-tmp/
+
+# Go build & test artifacts
+*.exe
+*.test
+*.out
+/whatsapp-sticker-bot
+/bot
