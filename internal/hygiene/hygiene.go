@@ -28,11 +28,18 @@ type AppStateBackend interface {
 	SendAppState(ctx context.Context, patch appstate.PatchInfo) error
 }
 
+// AltJIDResolver optionally resolves an alternate JID (such as PN <-> LID)
+// so bot-side delete/clear patches target whichever chat key the primary device uses.
+type AltJIDResolver interface {
+	ResolveAltJID(ctx context.Context, jid types.JID) (types.JID, bool)
+}
+
 type Manager struct {
 	store           *Store
 	backend         AppStateBackend
 	retention       time.Duration
 	cleanupInterval time.Duration
+	syncGrace       time.Duration
 
 	// opMu serializes all WhatsApp App State operations (archive, clear, flush)
 	// because whatsmeow.Client.SendAppState is not safe for concurrent updates on the same collection.
@@ -53,6 +60,7 @@ func NewManager(store *Store, backend AppStateBackend, retention, cleanupInterva
 		backend:         backend,
 		retention:       retention,
 		cleanupInterval: cleanupInterval,
+		syncGrace:       initialSyncGrace,
 		pendingArchives: make(map[string]*MessageRef),
 		nowFn:           time.Now,
 		paceFn: func(ctx context.Context) {
@@ -114,11 +122,16 @@ func isRecoverableAppStateError(err error) bool {
 	}
 	if errors.Is(err, appstate.ErrMismatchingLTHash) ||
 		errors.Is(err, appstate.ErrMismatchingPatchMAC) ||
+		errors.Is(err, appstate.ErrMismatchingContentMAC) ||
+		errors.Is(err, appstate.ErrMismatchingIndexMAC) ||
+		errors.Is(err, appstate.ErrMissingPreviousSetValueOperation) ||
 		errors.Is(err, whatsmeow.ErrAppStateUpdate) {
 		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "mismatching LTHash") ||
+		strings.Contains(msg, "mismatching") ||
+		strings.Contains(msg, "unexpectedly returned snapshot") ||
 		strings.Contains(msg, "UNIQUE constraint failed") ||
 		strings.Contains(msg, `code="409"`) ||
 		strings.Contains(msg, `code="500"`)
@@ -190,19 +203,22 @@ func (m *Manager) archiveChatLocked(ctx context.Context, jidStr string, lastMsg 
 }
 
 func (m *Manager) FlushPendingHygiene(ctx context.Context) {
-	if !m.opMu.TryLock() {
-		return
-	}
+	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
 	if !m.hasAppStateKey(ctx, true) {
 		return
 	}
 
+	m.flushPendingArchivesLocked(ctx)
+	m.clearExpiredChatsLocked(ctx)
+}
+
+func (m *Manager) flushPendingArchivesLocked(ctx context.Context) {
 	snap := m.store.Snapshot()
 	m.mu.Lock()
 	for jid, entry := range snap {
-		if !entry.Archived {
+		if !entry.Archived && !entry.Deleted {
 			if _, exists := m.pendingArchives[jid]; !exists {
 				m.pendingArchives[jid] = entry.LastMessage
 			}
@@ -227,8 +243,6 @@ func (m *Manager) FlushPendingHygiene(ctx context.Context) {
 		}
 		m.archiveChatLocked(ctx, item.jid, item.ref)
 	}
-
-	m.clearExpiredChatsLocked(ctx)
 }
 
 func (m *Manager) EnsureAppStateKey(ctx context.Context) bool {
@@ -239,14 +253,32 @@ func (m *Manager) EnsureAppStateKey(ctx context.Context) bool {
 
 	if m.hasAppStateKey(ctx, true) {
 		m.ResetAppStateWarning()
+		// Flush pending archives immediately, then wait briefly before 24h deletion
+		// so offline messages delivered right after reconnect update LastActivity first.
+		m.opMu.Lock()
+		m.flushPendingArchivesLocked(ctx)
+		m.opMu.Unlock()
+
+		if m.syncGrace > 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(m.syncGrace):
+			}
+		}
+		if !m.isSessionActive(sessionID) || ctx.Err() != nil {
+			return false
+		}
 		m.FlushPendingHygiene(ctx)
 		return true
 	}
 
-	select {
-	case <-ctx.Done():
-		return false
-	case <-time.After(initialSyncGrace):
+	if m.syncGrace > 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(m.syncGrace):
+		}
 	}
 
 	for attempt := 0; attempt <= 1; attempt++ {
@@ -297,26 +329,37 @@ func (m *Manager) isSessionActive(id int64) bool {
 	return m.syncSession == id
 }
 
-// BuildClearChatPatch creates a WhatsApp App State Sync patch equivalent to
-// Baileys chatModify({ clear: true, lastMessages }).
-func BuildClearChatPatch(target types.JID, lastMessageTimestamp time.Time, lastMessageKey *waCommon.MessageKey) appstate.PatchInfo {
-	if lastMessageTimestamp.IsZero() {
-		lastMessageTimestamp = time.Now()
+func newSyncActionMessageRange(cutoff time.Time, lastMessageTime time.Time, lastMessageKey *waCommon.MessageKey) *waSyncAction.SyncActionMessageRange {
+	if cutoff.IsZero() {
+		cutoff = time.Now()
 	}
+	cutoffSec := cutoff.Unix()
 	msgRange := &waSyncAction.SyncActionMessageRange{
-		LastMessageTimestamp: proto.Int64(lastMessageTimestamp.Unix()),
+		LastMessageTimestamp:       proto.Int64(cutoffSec),
+		LastSystemMessageTimestamp: proto.Int64(cutoffSec),
 	}
 	if lastMessageKey != nil {
+		msgSec := cutoffSec
+		if !lastMessageTime.IsZero() && lastMessageTime.Unix() > 0 {
+			msgSec = lastMessageTime.Unix()
+		}
 		msgRange.Messages = []*waSyncAction.SyncActionMessage{{
 			Key:       lastMessageKey,
-			Timestamp: proto.Int64(lastMessageTimestamp.Unix()),
+			Timestamp: proto.Int64(msgSec),
 		}}
 	}
+	return msgRange
+}
+
+// BuildClearChatPatch creates a WhatsApp App State Sync patch equivalent to
+// clearing all messages, starred messages, and media on the bot account only.
+func BuildClearChatPatch(target types.JID, lastMessageTimestamp time.Time, lastMessageKey *waCommon.MessageKey) appstate.PatchInfo {
+	msgRange := newSyncActionMessageRange(lastMessageTimestamp, lastMessageTimestamp, lastMessageKey)
 
 	return appstate.PatchInfo{
 		Type: appstate.WAPatchRegularHigh,
 		Mutations: []appstate.MutationInfo{{
-			Index:   []string{appstate.IndexClearChat, target.String(), "1", "0"},
+			Index:   []string{appstate.IndexClearChat, target.String(), "1", "1"},
 			Version: 6,
 			Value: &waSyncAction.SyncActionValue{
 				ClearChatAction: &waSyncAction.ClearChatAction{
@@ -324,6 +367,80 @@ func BuildClearChatPatch(target types.JID, lastMessageTimestamp time.Time, lastM
 				},
 			},
 		}},
+	}
+}
+
+// BuildDeleteChatPatch creates a WhatsApp App State Sync patch that deletes the chat
+// thread and all its media on the bot account only, without affecting the remote user.
+func BuildDeleteChatPatch(target types.JID, cutoff time.Time, lastMessageTime time.Time, lastMessageKey *waCommon.MessageKey) appstate.PatchInfo {
+	msgRange := newSyncActionMessageRange(cutoff, lastMessageTime, lastMessageKey)
+
+	return appstate.PatchInfo{
+		Type: appstate.WAPatchRegularHigh,
+		Mutations: []appstate.MutationInfo{{
+			Index:   []string{appstate.IndexDeleteChat, target.String(), "1"},
+			Version: 6,
+			Value: &waSyncAction.SyncActionValue{
+				DeleteChatAction: &waSyncAction.DeleteChatAction{
+					MessageRange: msgRange,
+				},
+			},
+		}},
+	}
+}
+
+// BuildAutoDeletePatch combines clearChat (starred + media) and deleteChat (deleteMedia=true)
+// in one regular_high patch for target and an optional alternate JID (LID <-> PN) so all
+// bot-side conversation history is deleted without touching the regular user's chat.
+func BuildAutoDeletePatch(target types.JID, altTarget *types.JID, cutoff time.Time, lastMessageTime time.Time, lastMessageKey *waCommon.MessageKey) appstate.PatchInfo {
+	primaryRange := newSyncActionMessageRange(cutoff, lastMessageTime, lastMessageKey)
+	mutations := []appstate.MutationInfo{
+		{
+			Index:   []string{appstate.IndexClearChat, target.String(), "1", "1"},
+			Version: 6,
+			Value: &waSyncAction.SyncActionValue{
+				ClearChatAction: &waSyncAction.ClearChatAction{
+					MessageRange: primaryRange,
+				},
+			},
+		},
+		{
+			Index:   []string{appstate.IndexDeleteChat, target.String(), "1"},
+			Version: 6,
+			Value: &waSyncAction.SyncActionValue{
+				DeleteChatAction: &waSyncAction.DeleteChatAction{
+					MessageRange: newSyncActionMessageRange(cutoff, lastMessageTime, lastMessageKey),
+				},
+			},
+		},
+	}
+
+	if altTarget != nil && !altTarget.IsEmpty() && altTarget.String() != target.String() {
+		mutations = append(mutations,
+			appstate.MutationInfo{
+				Index:   []string{appstate.IndexClearChat, altTarget.String(), "1", "1"},
+				Version: 6,
+				Value: &waSyncAction.SyncActionValue{
+					ClearChatAction: &waSyncAction.ClearChatAction{
+						MessageRange: newSyncActionMessageRange(cutoff, time.Time{}, nil),
+					},
+				},
+			},
+			appstate.MutationInfo{
+				Index:   []string{appstate.IndexDeleteChat, altTarget.String(), "1"},
+				Version: 6,
+				Value: &waSyncAction.SyncActionValue{
+					DeleteChatAction: &waSyncAction.DeleteChatAction{
+						MessageRange: newSyncActionMessageRange(cutoff, time.Time{}, nil),
+					},
+				},
+			},
+		)
+	}
+
+	return appstate.PatchInfo{
+		Type:      appstate.WAPatchRegularHigh,
+		Mutations: mutations,
 	}
 }
 
@@ -339,15 +456,21 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 	}
 
 	nowMs := m.nowFn().UnixMilli()
+	nowSec := nowMs / 1000
 	retentionMs := m.retention.Milliseconds()
 	snap := m.store.Snapshot()
 	cleared := 0
+
+	var altResolver AltJIDResolver
+	if r, ok := m.backend.(AltJIDResolver); ok {
+		altResolver = r
+	}
 
 	for jidStr, entry := range snap {
 		if ctx.Err() != nil {
 			break
 		}
-		if entry.LastClearedAt >= entry.LastActivity {
+		if entry.Deleted && entry.LastClearedAt >= entry.LastActivity {
 			continue
 		}
 		if nowMs-entry.LastActivity < retentionMs {
@@ -360,27 +483,41 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 			continue
 		}
 
-		var ts time.Time
+		var lastMsgTime time.Time
 		var msgKey *waCommon.MessageKey
 		if entry.LastMessage != nil && entry.LastMessage.Key.ID != "" {
-			ts, msgKey = messageRefToSyncParams(jidStr, entry.LastMessage)
-		} else {
-			ts = time.UnixMilli(entry.LastActivity)
+			lastMsgTime, msgKey = messageRefToSyncParams(jidStr, entry.LastMessage)
+		}
+		cutoffSec := entry.LastActivity / 1000
+		if !lastMsgTime.IsZero() && lastMsgTime.Unix() > cutoffSec {
+			cutoffSec = lastMsgTime.Unix()
+		}
+		// Cover sub-second / reaction timestamp skew while remaining safely ~24h in the past.
+		if cutoffSec+5 <= nowSec {
+			cutoffSec += 5
+		}
+		cutoffTime := time.Unix(cutoffSec, 0)
+
+		var altPtr *types.JID
+		if altResolver != nil {
+			if alt, ok := altResolver.ResolveAltJID(ctx, target); ok && !alt.IsEmpty() && alt.String() != target.String() {
+				altPtr = &alt
+			}
 		}
 
-		patch := BuildClearChatPatch(target, ts, msgKey)
+		patch := BuildAutoDeletePatch(target, altPtr, cutoffTime, lastMsgTime, msgKey)
 		if err := m.sendAppStateSafe(ctx, patch); err != nil {
-			log.Printf("[Hygiene] Gagal clear chat 24h %s: %v", jidStr, err)
+			log.Printf("[Hygiene] Gagal delete chat 24h %s: %v", jidStr, err)
 			continue
 		}
 
-		m.store.MarkCleared(jidStr, nowMs)
+		m.store.MarkDeleted(jidStr, nowMs)
 		cleared++
 		m.paceFn(ctx)
 	}
 
 	if cleared > 0 {
-		log.Printf("[Hygiene] Cleared %d chat (>= 24h).", cleared)
+		log.Printf("[Hygiene] Deleted %d bot-side chat(s) (>= 24h).", cleared)
 	}
 	return cleared
 }

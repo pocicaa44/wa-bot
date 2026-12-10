@@ -21,6 +21,7 @@ type fakeBackend struct {
 	sendDelay     time.Duration
 	inFlightSends int
 	maxConcurrent int
+	altJIDs       map[string]types.JID
 }
 
 func (f *fakeBackend) HasAppStateKey(ctx context.Context) (bool, error) {
@@ -58,6 +59,14 @@ func (f *fakeBackend) SendAppState(ctx context.Context, patch appstate.PatchInfo
 	}
 	f.mu.Unlock()
 	return failErr
+}
+
+func (f *fakeBackend) ResolveAltJID(ctx context.Context, jid types.JID) (types.JID, bool) {
+	if f.altJIDs == nil {
+		return types.EmptyJID, false
+	}
+	alt, ok := f.altJIDs[jid.String()]
+	return alt, ok
 }
 
 func TestStoreLoadsExistingSchemaAndLegacyNumericEntries(t *testing.T) {
@@ -143,7 +152,7 @@ func TestArchiveAndClearExpiredChats(t *testing.T) {
 		t.Fatal("expected chat to be marked archived")
 	}
 
-	// Advance 25 hours -> ClearExpiredChats emits ClearChat patch
+	// Advance 25 hours -> ClearExpiredChats emits clearChat (deleteMedia=1) + deleteChat (deleteMedia=1)
 	now = now.Add(25 * time.Hour)
 	cleared := mgr.ClearExpiredChats(context.Background())
 	if cleared != 1 {
@@ -152,19 +161,28 @@ func TestArchiveAndClearExpiredChats(t *testing.T) {
 	if len(backend.patches) != 2 {
 		t.Fatalf("expected 2 patches total, got %d", len(backend.patches))
 	}
-	clearPatch := backend.patches[1]
-	if clearPatch.Type != appstate.WAPatchRegularHigh || len(clearPatch.Mutations) != 1 {
-		t.Fatalf("unexpected clear patch: %+v", clearPatch)
+	deletePatch := backend.patches[1]
+	if deletePatch.Type != appstate.WAPatchRegularHigh || len(deletePatch.Mutations) != 2 {
+		t.Fatalf("unexpected auto-delete patch: %+v", deletePatch)
 	}
-	mut := clearPatch.Mutations[0]
-	if mut.Version != 6 || mut.Index[0] != appstate.IndexClearChat || mut.Index[1] != jid || mut.Index[2] != "1" || mut.Index[3] != "0" {
-		t.Fatalf("unexpected clear mutation index/version: %+v", mut)
+	clearMut := deletePatch.Mutations[0]
+	if clearMut.Version != 6 || clearMut.Index[0] != appstate.IndexClearChat || clearMut.Index[1] != jid || clearMut.Index[2] != "1" || clearMut.Index[3] != "1" {
+		t.Fatalf("unexpected clear mutation index/version: %+v", clearMut)
 	}
-	if mut.Value.GetClearChatAction().GetMessageRange().GetLastMessageTimestamp() == 0 {
-		t.Fatal("expected non-zero LastMessageTimestamp in ClearChatAction")
+	clearRange := clearMut.Value.GetClearChatAction().GetMessageRange()
+	if clearRange.GetLastMessageTimestamp() == 0 || clearRange.GetLastSystemMessageTimestamp() == 0 {
+		t.Fatalf("expected non-zero LastMessageTimestamp and LastSystemMessageTimestamp in ClearChatAction: %+v", clearRange)
+	}
+	delMut := deletePatch.Mutations[1]
+	if delMut.Version != 6 || delMut.Index[0] != appstate.IndexDeleteChat || delMut.Index[1] != jid || delMut.Index[2] != "1" {
+		t.Fatalf("unexpected delete mutation index/version: %+v", delMut)
+	}
+	delRange := delMut.Value.GetDeleteChatAction().GetMessageRange()
+	if delRange.GetLastMessageTimestamp() == 0 || delRange.GetLastSystemMessageTimestamp() == 0 {
+		t.Fatalf("expected non-zero LastMessageTimestamp and LastSystemMessageTimestamp in DeleteChatAction: %+v", delRange)
 	}
 
-	// Running again should not re-clear already cleared chat
+	// Running again should not re-delete already deleted chat
 	if cleared2 := mgr.ClearExpiredChats(context.Background()); cleared2 != 0 {
 		t.Fatalf("expected 0 cleared on second run, got %d", cleared2)
 	}
@@ -177,8 +195,20 @@ func TestArchiveAndClearExpiredChats(t *testing.T) {
 	if err := reloaded.Load(); err != nil {
 		t.Fatalf("Reload failed: %v", err)
 	}
-	if !reloaded.Snapshot()[jid].Archived || reloaded.Snapshot()[jid].LastClearedAt == 0 {
-		t.Fatalf("reloaded state mismatch: %+v", reloaded.Snapshot()[jid])
+	entry := reloaded.Snapshot()[jid]
+	if entry.Archived || !entry.Deleted || entry.LastClearedAt == 0 {
+		t.Fatalf("reloaded state mismatch (expected Archived=false, Deleted=true): %+v", entry)
+	}
+
+	// If the user texts again later, RecordIncoming resets Deleted and requests re-archiving
+	if !reloaded.RecordIncoming(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "MSG2", FromMe: false},
+		MessageTimestamp: now.Unix(),
+	}) {
+		t.Fatal("expected needsArchive=true when deleted chat receives a new message")
+	}
+	if reloaded.Snapshot()[jid].Deleted {
+		t.Fatal("expected Deleted=false after new incoming message")
 	}
 }
 
@@ -188,8 +218,82 @@ func TestBuildClearChatPatchStructure(t *testing.T) {
 	if patch.Type != appstate.WAPatchRegularHigh {
 		t.Fatalf("got type %s", patch.Type)
 	}
-	if patch.Mutations[0].Index[0] != "clearChat" {
-		t.Fatalf("got index %v", patch.Mutations[0].Index)
+	mut := patch.Mutations[0]
+	if mut.Index[0] != "clearChat" || mut.Index[2] != "1" || mut.Index[3] != "1" {
+		t.Fatalf("got index %v", mut.Index)
+	}
+	if mut.Value.GetClearChatAction().GetMessageRange().GetLastSystemMessageTimestamp() == 0 {
+		t.Fatal("expected LastSystemMessageTimestamp to be populated")
+	}
+}
+
+func TestAutoDeleteResolvesAltJIDAndUsesMaxActivityCutoff(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seen_jids.json")
+	store := NewStore(dir, path)
+
+	msgTime := time.Unix(1700000000, 0)
+	actTime := msgTime.Add(16 * time.Second)
+	store.nowFn = func() time.Time { return actTime }
+
+	lidJID := "110686206173189@lid"
+	pnJID := types.NewJID("628123456789", types.DefaultUserServer)
+	store.RecordIncoming(lidJID, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: lidJID, ID: "M1", FromMe: false},
+		MessageTimestamp: msgTime.Unix(),
+	})
+	store.MarkArchived(lidJID)
+
+	backend := &fakeBackend{
+		hasKey: true,
+		altJIDs: map[string]types.JID{
+			lidJID: pnJID,
+		},
+	}
+	mgr := NewManager(store, backend, 24*time.Hour, 30*time.Minute)
+	mgr.nowFn = func() time.Time { return actTime.Add(25 * time.Hour) }
+	mgr.paceFn = func(ctx context.Context) {}
+
+	if cleared := mgr.ClearExpiredChats(context.Background()); cleared != 1 {
+		t.Fatalf("expected 1 cleared chat, got %d", cleared)
+	}
+	if len(backend.patches) != 1 || len(backend.patches[0].Mutations) != 4 {
+		t.Fatalf("expected 4 mutations (clear+delete for LID and PN), got %+v", backend.patches)
+	}
+	muts := backend.patches[0].Mutations
+	if muts[0].Index[1] != lidJID || muts[1].Index[1] != lidJID || muts[2].Index[1] != pnJID.String() || muts[3].Index[1] != pnJID.String() {
+		t.Fatalf("unexpected mutation target JIDs: %+v", muts)
+	}
+	cutoff := muts[1].Value.GetDeleteChatAction().GetMessageRange().GetLastMessageTimestamp()
+	if cutoff < actTime.Unix() {
+		t.Fatalf("expected cutoff >= LastActivity (%d), got %d", actTime.Unix(), cutoff)
+	}
+}
+
+func TestLegacyClearedEntryMigratesToDeletedOnce(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seen_jids.json")
+	old := time.Unix(1700000000, 0)
+	// Simulate an entry marked cleared by the older ClearChat-only bot (no "deleted" field)
+	raw := `{"158420002967728@lid":{"firstSeen":1700000000000,"lastActivity":1700000000000,"lastClearedAt":1700001000000,"archived":true,"lastMessage":null}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewStore(dir, path)
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	backend := &fakeBackend{hasKey: true}
+	mgr := NewManager(store, backend, 24*time.Hour, 30*time.Minute)
+	mgr.nowFn = func() time.Time { return old.Add(48 * time.Hour) }
+	mgr.paceFn = func(ctx context.Context) {}
+
+	if cleared := mgr.ClearExpiredChats(context.Background()); cleared != 1 {
+		t.Fatalf("expected legacy non-deleted entry to be deleted once, got %d", cleared)
+	}
+	if cleared2 := mgr.ClearExpiredChats(context.Background()); cleared2 != 0 {
+		t.Fatalf("expected 0 on second pass, got %d", cleared2)
 	}
 }
 

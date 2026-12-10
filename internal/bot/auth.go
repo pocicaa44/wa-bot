@@ -40,22 +40,47 @@ func FormatPairingCode(code string) string {
 }
 
 func promptLine(r io.Reader, w io.Writer, question string) (string, error) {
+	return promptLineCtx(context.Background(), r, w, question)
+}
+
+func promptLineCtx(ctx context.Context, r io.Reader, w io.Writer, question string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if _, err := fmt.Fprint(w, question); err != nil {
 		return "", err
 	}
-	reader := bufio.NewReader(r)
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
+	type readResult struct {
+		line string
+		err  error
 	}
-	return strings.TrimSpace(line), nil
+	ch := make(chan readResult, 1)
+	go func() {
+		reader := bufio.NewReader(r)
+		line, err := reader.ReadString('\n')
+		ch <- readResult{line: line, err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-ch:
+		if res.err != nil && !errors.Is(res.err, io.EOF) {
+			return "", res.err
+		}
+		return strings.TrimSpace(res.line), nil
+	}
 }
 
 func SelectAuthMethod(cfg config.Config, r io.Reader, w io.Writer) (string, error) {
+	return selectAuthMethodCtx(context.Background(), cfg, r, w)
+}
+
+func selectAuthMethodCtx(ctx context.Context, cfg config.Config, r io.Reader, w io.Writer) (string, error) {
 	if cfg.AuthMethod == "qr" || cfg.AuthMethod == "pairing" {
 		return cfg.AuthMethod, nil
 	}
-	ans, err := promptLine(r, w, "Link device via [1] QR Code (default) or [2] Pairing Code: ")
+	ans, err := promptLineCtx(ctx, r, w, "Link device via [1] QR Code (default) or [2] Pairing Code: ")
 	if err != nil {
 		return "", err
 	}
@@ -66,10 +91,14 @@ func SelectAuthMethod(cfg config.Config, r io.Reader, w io.Writer) (string, erro
 }
 
 func ResolvePhoneNumber(cfg config.Config, r io.Reader, w io.Writer) (string, error) {
+	return resolvePhoneNumberCtx(context.Background(), cfg, r, w)
+}
+
+func resolvePhoneNumberCtx(ctx context.Context, cfg config.Config, r io.Reader, w io.Writer) (string, error) {
 	if cfg.PhoneNumber != "" {
 		return NormalizePhoneNumber(cfg.PhoneNumber), nil
 	}
-	ans, err := promptLine(r, w, "Enter WhatsApp phone number with country code (e.g. 628123456789): ")
+	ans, err := promptLineCtx(ctx, r, w, "Enter WhatsApp phone number with country code (e.g. 628123456789): ")
 	if err != nil {
 		return "", err
 	}
@@ -77,14 +106,14 @@ func ResolvePhoneNumber(cfg config.Config, r io.Reader, w io.Writer) (string, er
 }
 
 func LinkDevice(ctx context.Context, client *whatsmeow.Client, cfg config.Config) error {
-	method, err := SelectAuthMethod(cfg, os.Stdin, os.Stdout)
+	method, err := selectAuthMethodCtx(ctx, cfg, os.Stdin, os.Stdout)
 	if err != nil {
 		return fmt.Errorf("select auth method: %w", err)
 	}
 
 	var phone string
 	if method == "pairing" {
-		phone, err = ResolvePhoneNumber(cfg, os.Stdin, os.Stdout)
+		phone, err = resolvePhoneNumberCtx(ctx, cfg, os.Stdin, os.Stdout)
 		if err != nil {
 			return fmt.Errorf("read phone number: %w", err)
 		}
@@ -103,6 +132,7 @@ func LinkDevice(ctx context.Context, client *whatsmeow.Client, cfg config.Config
 	}
 
 	pairingRequested := false
+	linked := false
 	for evt := range qrChan {
 		switch evt.Event {
 		case "code":
@@ -120,6 +150,7 @@ func LinkDevice(ctx context.Context, client *whatsmeow.Client, cfg config.Config
 				}
 			}
 		case "success":
+			linked = true
 			log.Printf("[Auth] Device linked successfully.")
 			return nil
 		case "timeout":
@@ -132,6 +163,12 @@ func LinkDevice(ctx context.Context, client *whatsmeow.Client, cfg config.Config
 		default:
 			log.Printf("[Auth] Login event: %s", evt.Event)
 		}
+	}
+	if !linked && client.Store.ID == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return errors.New("pairing channel closed before linking completed")
 	}
 	return nil
 }

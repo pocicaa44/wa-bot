@@ -22,17 +22,18 @@ func TestParseVStickerCommand(t *testing.T) {
 		warning bool
 		errSub  string
 	}{
-		{"/vsticker", true, 10, false, ""},
-		{"  /VSTICKER  ", true, 10, false, ""},
-		{"/vsticker 5", true, 5, false, ""},
-		{"/vsticker 2.5", true, 2.5, false, ""},
-		{"/vsticker 15", true, 10, true, ""},
-		{"/vsticker 0.5", false, 0, false, "minimal 1 detik"},
-		{"/vsticker 0", false, 0, false, "minimal 1 detik"},
-		{"/vsticker abc", false, 0, false, "Format salah"},
-		{"/vsticker 5 extra", false, 0, false, "Format salah"},
-		{"/vsticker -2", false, 0, false, "Format salah"},
-		{"/sticker", false, 0, false, "Format salah"},
+		{".sv", true, 10, false, ""},
+		{"  .SV  ", true, 10, false, ""},
+		{".sv 5", true, 5, false, ""},
+		{".sv 2.5", true, 2.5, false, ""},
+		{".sv 15", true, 10, true, ""},
+		{".sv 0.5", false, 0, false, "minimal 1 detik"},
+		{".sv 0", false, 0, false, "minimal 1 detik"},
+		{".sv abc", false, 0, false, "Format salah"},
+		{".sv 5 extra", false, 0, false, "Format salah"},
+		{".sv -2", false, 0, false, "Format salah"},
+		{".s", false, 0, false, "Format salah"},
+		{"/vsticker", false, 0, false, "Format salah"},
 	}
 
 	for _, tc := range cases {

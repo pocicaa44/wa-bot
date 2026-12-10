@@ -24,13 +24,14 @@ func TestParseSoundStickerCommand(t *testing.T) {
 		dur     float64
 		warning bool
 	}{
-		{"/ssticker", true, 10, false},
-		{"/soundsticker 4", true, 4, false},
-		{"/asticker 2.5", true, 2.5, false},
-		{"/ssticker 15", true, 10, true},
-		{"/ssticker 0.5", false, 0, false},
-		{"/ssticker abc", false, 0, false},
-		{"/vsticker 5", false, 0, false},
+		{".sa", true, 10, false},
+		{".sa 4", true, 4, false},
+		{".SA 2.5", true, 2.5, false},
+		{".sa 15", true, 10, true},
+		{".sa 0.5", false, 0, false},
+		{".sa abc", false, 0, false},
+		{".sv 5", false, 0, false},
+		{"/ssticker 5", false, 0, false},
 	}
 
 	for _, tc := range cases {

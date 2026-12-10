@@ -1,7 +1,10 @@
 package bot
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -233,18 +236,18 @@ func TestHandlerCommandsAndFiltering(t *testing.T) {
 		t.Fatalf("unexpected fallback: %q", mm.texts[3].text)
 	}
 
-	// /stiker alias on image -> unquoted static sticker
+	// .s on image -> unquoted static sticker
 	h.HandleMessage(ctx, makeDMMessage("M5", &waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("/stiker")},
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(".s")},
 	}))
 	if len(mm.stickers) != 1 || mm.stickers[0].animated || mm.stickers[0].quoted {
 		t.Fatalf("unexpected static image sticker record: %+v", mm.stickers)
 	}
 
-	// /vsticker 15 on video -> warning + animated quoted sticker
+	// .sv 15 on video -> warning + animated quoted sticker
 	beforeTexts := len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("M6", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/vsticker 15")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv 15")},
 	}))
 	if len(mm.stickers) != 2 || !mm.stickers[1].animated || !mm.stickers[1].quoted {
 		t.Fatalf("unexpected animated sticker record: %+v", mm.stickers)
@@ -253,11 +256,11 @@ func TestHandlerCommandsAndFiltering(t *testing.T) {
 		t.Fatalf("expected duration warning, got %+v", mm.texts[beforeTexts:])
 	}
 
-	// /sticker on quoted video -> static quoted sticker + info text
+	// .s on quoted video -> static quoted sticker + info text
 	beforeTexts = len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("M7", &waE2E.Message{
 		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
-			Text: proto.String("/sticker"),
+			Text: proto.String(".s"),
 			ContextInfo: &waE2E.ContextInfo{
 				QuotedMessage: &waE2E.Message{VideoMessage: &waE2E.VideoMessage{}},
 			},
@@ -266,17 +269,26 @@ func TestHandlerCommandsAndFiltering(t *testing.T) {
 	if len(mm.stickers) != 3 || mm.stickers[2].animated || !mm.stickers[2].quoted {
 		t.Fatalf("unexpected static video sticker record: %+v", mm.stickers)
 	}
-	if mm.texts[beforeTexts].text != "Stiker statis dibuat dari frame pertama video. Gunakan /vsticker untuk stiker bergerak." {
+	if mm.texts[beforeTexts].text != "Stiker statis dibuat dari frame pertama video. Gunakan .sv untuk stiker bergerak." {
 		t.Fatalf("expected static video tip, got %q", mm.texts[beforeTexts].text)
 	}
 
-	// /vsticker on image -> user error
+	// .sv on image -> user error
 	beforeTexts = len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("M8", &waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("/vsticker")},
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(".sv")},
 	}))
-	if mm.texts[beforeTexts].text != "/vsticker hanya untuk video. Untuk gambar, gunakan /sticker." {
-		t.Fatalf("unexpected /vsticker on image reply: %q", mm.texts[beforeTexts].text)
+	if mm.texts[beforeTexts].text != ".sv hanya untuk video. Untuk gambar, gunakan .s." {
+		t.Fatalf("unexpected .sv on image reply: %q", mm.texts[beforeTexts].text)
+	}
+
+	// Legacy /sticker falls back to unknown command message
+	beforeTexts = len(mm.texts)
+	h.HandleMessage(ctx, makeDMMessage("M9", &waE2E.Message{
+		Conversation: proto.String("/sticker"),
+	}))
+	if mm.texts[beforeTexts].text != FallbackMessage {
+		t.Fatalf("expected fallback for legacy /sticker, got %q", mm.texts[beforeTexts].text)
 	}
 }
 
@@ -337,7 +349,7 @@ func TestHandlerErrorsLockAndRateLimit(t *testing.T) {
 
 	// Image download error -> replies "failed"
 	h.HandleMessage(ctx, makeDMMessage("E1", &waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("/sticker")},
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(".s")},
 	}))
 	if len(mm.texts) != 1 || mm.texts[0].text != "failed" {
 		t.Fatalf("expected 'failed' reply, got %+v", mm.texts)
@@ -346,7 +358,7 @@ func TestHandlerErrorsLockAndRateLimit(t *testing.T) {
 	// Video > 16MB user error
 	mm.dlVidErr = media.NewUserError("Video terlalu besar (maks 16MB).")
 	h.HandleMessage(ctx, makeDMMessage("E2", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/vsticker 3")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv 3")},
 	}))
 	if len(mm.texts) != 2 || mm.texts[1].text != "Video terlalu besar (maks 16MB)." {
 		t.Fatalf("expected size user error, got %+v", mm.texts)
@@ -364,10 +376,152 @@ func TestHandlerErrorsLockAndRateLimit(t *testing.T) {
 	h2.tryLockVideo(jidStr)
 	before := len(mm.texts)
 	h2.HandleMessage(ctx, makeDMMessage("E4", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/vsticker")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv")},
 	}))
 	h2.unlockVideo(jidStr)
 	if len(mm.texts) != before+1 || mm.texts[before].text != "Tunggu, stiker sebelumnya sedang diproses." {
 		t.Fatalf("expected busy lock reply, got %+v", mm.texts[before:])
+	}
+
+	// Uppercase & newline-delimited commands (.S, .sv\n5, .sa\n4)
+	mm3 := &mockMessenger{}
+	h3 := NewHandler(cfg, mm3, mc, nil, ratelimit.New(50, time.Minute))
+	defer h3.Close()
+	h3.HandleMessage(ctx, makeDMMessage("U1", &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("  .S  ")},
+	}))
+	h3.HandleMessage(ctx, makeDMMessage("U2", &waE2E.Message{
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv\n5")},
+	}))
+	h3.HandleMessage(ctx, makeDMMessage("U3", &waE2E.Message{
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".SA\t4")},
+	}))
+	if len(mm3.stickers) != 2 || len(mm3.soundStickers) != 1 {
+		t.Fatalf("expected 2 stickers and 1 sound sticker for case/whitespace variants, got stickers=%d sound=%d texts=%+v", len(mm3.stickers), len(mm3.soundStickers), mm3.texts)
+	}
+}
+
+func TestAppOnEventTracksIsFromMeForExistingChatsAndSkipsOwnChat(t *testing.T) {
+	tmpRoot := t.TempDir()
+	cfg := config.Load(tmpRoot)
+	app, err := NewApp(context.Background(), cfg, false)
+	if err != nil {
+		t.Fatalf("NewApp failed: %v", err)
+	}
+	defer app.Shutdown()
+
+	ownPN := types.NewJID("628000000000", types.DefaultUserServer)
+	ownLID := types.NewJID("999000000000", types.HiddenUserServer)
+	app.client.Store.ID = &ownPN
+	app.client.Store.LID = ownLID
+
+	userJID := types.NewJID("628123456789", types.DefaultUserServer)
+	app.hygiene.Store().RecordIncoming(userJID.String(), &hygiene.MessageRef{
+		Key:              hygiene.MessageKeyRef{RemoteJID: userJID.String(), ID: "IN_1", FromMe: false},
+		MessageTimestamp: 1700000000,
+	})
+
+	// Manual reply from primary phone updates LastMessage in hygiene store without queueing
+	app.onEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     userJID,
+				Sender:   ownPN,
+				IsFromMe: true,
+			},
+			ID:        "FROM_PHONE_1",
+			Timestamp: time.Unix(1700000050, 0),
+		},
+		Message: &waE2E.Message{Conversation: proto.String("manual reply")},
+	})
+
+	snap := app.hygiene.Store().Snapshot()
+	if snap[userJID.String()].LastMessage == nil || snap[userJID.String()].LastMessage.Key.ID != "FROM_PHONE_1" {
+		t.Fatalf("expected LastMessage updated to FROM_PHONE_1, got %+v", snap[userJID.String()].LastMessage)
+	}
+
+	// Self-chat ("Note to Self") must never be tracked for auto-deletion
+	app.onEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     ownPN,
+				Sender:   ownPN,
+				IsFromMe: true,
+			},
+			ID:        "SELF_1",
+			Timestamp: time.Unix(1700000060, 0),
+		},
+		Message: &waE2E.Message{Conversation: proto.String("note to self")},
+	})
+	if _, exists := app.hygiene.Store().Snapshot()[ownPN.String()]; exists {
+		t.Fatal("expected self-chat not to be tracked in hygiene store")
+	}
+}
+
+func TestResetSessionRemovesSQLiteSidecarsAndPreservesHygiene(t *testing.T) {
+	tmpRoot := t.TempDir()
+	cfg := config.Load(tmpRoot)
+
+	container, err := NewSQLiteContainer(context.Background(), cfg.SessionDBPath, "SILENT")
+	if err != nil {
+		t.Fatalf("NewSQLiteContainer failed: %v", err)
+	}
+	if _, err := container.GetFirstDevice(context.Background()); err != nil {
+		t.Fatalf("GetFirstDevice failed: %v", err)
+	}
+	if err := container.Close(); err != nil {
+		t.Fatalf("Close container failed: %v", err)
+	}
+
+	sidecars := []string{
+		cfg.SessionDBPath + "-wal",
+		cfg.SessionDBPath + "-shm",
+		cfg.SessionDBPath + "-journal",
+		filepath.Join(cfg.SessionDir, "creds.json"),
+	}
+	for _, p := range sidecars {
+		if err := os.WriteFile(p, []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitkeep := filepath.Join(cfg.SessionDir, ".gitkeep")
+	if err := os.WriteFile(gitkeep, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.EnsureDir(cfg.DataDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.SeenJIDsFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ResetSession(context.Background(), cfg); err != nil {
+		t.Fatalf("ResetSession failed: %v", err)
+	}
+
+	for _, p := range append([]string{cfg.SessionDBPath}, sidecars...) {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted, stat err=%v", p, err)
+		}
+	}
+	if _, err := os.Stat(gitkeep); err != nil {
+		t.Fatalf("expected .gitkeep to be preserved: %v", err)
+	}
+	if _, err := os.Stat(cfg.SeenJIDsFile); err != nil {
+		t.Fatalf("expected seen_jids.json to be preserved: %v", err)
+	}
+}
+
+func TestPromptLineCtxHonorsCancellation(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var out bytes.Buffer
+	if _, err := promptLineCtx(ctx, pr, &out, "Prompt: "); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

@@ -31,17 +31,25 @@ Run on a 2 GB RAM Linux server with a soft Go heap limit:
 GOMEMLIMIT=1200MiB ./whatsapp-sticker-bot
 ```
 
-Reset the WhatsApp SQLite session (`./auth_info/whatsmeow.db`):
+Reset the WhatsApp SQLite session (`./auth_info/whatsmeow.db`) — attempts remote unlink (`Logout`), deletes local session files (preserving `data/seen_jids.json`), and starts fresh QR/Pairing Code linking:
 
 ```bash
-./whatsapp-sticker-bot --clean
+./whatsapp-sticker-bot --clean    # or --reset
+# or during development:
+go run ./cmd/bot --clean
+```
+
+To unlink and clear the session without immediately re-pairing (exit after reset):
+
+```bash
+./whatsapp-sticker-bot --logout   # or --reset-only / --clean-only
 ```
 
 ## Commands (DM Only)
 
-- `/sticker` or `/stiker` — Send or reply to an image for a static WebP sticker, or reply to a video for a static first-frame sticker.
-- `/vsticker [seconds]` — Send or reply to a video/GIF for an animated WebP sticker (output 1–10s, default 10s).
-- `/ssticker [seconds]` (aliases `/soundsticker`, `/asticker`) — Create a WhatsApp Sound Sticker from a video with audio, or by pairing a photo with an audio/voice note (videos without audio automatically fall back to a regular animated sticker).
+- `.s` — Send or reply to an image for a static WebP sticker, or reply to a video for a static first-frame sticker.
+- `.sv [seconds]` — Send or reply to a video/GIF for an animated WebP sticker (output 1–10s, default 10s).
+- `.sa [seconds]` — Create a WhatsApp Sound Sticker from a video with audio, or by pairing a photo with an audio/voice note (videos without audio automatically fall back to a regular animated sticker).
 - `/cancel` — Cancel a pending photo/audio Sound Sticker pairing.
 - `/help` — Show command menu.
 - `/status` — Check bot readiness (`ready`).
@@ -90,7 +98,7 @@ whatsapp_bot/
 ├── internal/
 │   ├── bot/                   # Auth (QR/Pairing), whatsmeow client, command handler, sound stickers
 │   ├── config/                # Env & .env configuration, defaults, stale tmp cleanup
-│   ├── hygiene/               # seen_jids.json persistence, auto-archive, 24h ClearChat
+│   ├── hygiene/               # seen_jids.json persistence, auto-archive, 24h bot-side ClearChat+DeleteChat
 │   ├── media/                 # Bounded media worker pool, file-backed FFmpeg pipeline, WebP EXIF
 │   ├── monitor/               # Cross-platform RSS/Peak RSS/Heap/CPU & queue structured diagnostics
 │   ├── outbox/                # Centralized outgoing queue: per-chat FIFO, pacing, dedup, retry/backoff

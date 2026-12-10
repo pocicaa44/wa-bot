@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,12 +52,98 @@ type App struct {
 }
 
 func CleanSessionDB(dbPath string) error {
-	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm"} {
+	for _, p := range []string{dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return err
+			return fmt.Errorf("remove session file %s (pastikan tidak ada instance bot lain yang berjalan): %w", p, err)
 		}
 	}
 	return nil
+}
+
+// CleanSessionFiles removes the SQLite session DB, its journal/WAL/SHM sidecars,
+// and any leftover non-dotfile session artifacts inside cfg.SessionDir when the DB
+// resides there. Preserves data/seen_jids.json and dotfiles like .gitkeep.
+func CleanSessionFiles(cfg config.Config) error {
+	if err := CleanSessionDB(cfg.SessionDBPath); err != nil {
+		return err
+	}
+	if cfg.SessionDir == "" {
+		return nil
+	}
+	if filepath.Clean(filepath.Dir(cfg.SessionDBPath)) != filepath.Clean(cfg.SessionDir) {
+		return nil
+	}
+	entries, err := os.ReadDir(cfg.SessionDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		p := filepath.Join(cfg.SessionDir, entry.Name())
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove session artifact %s (pastikan tidak ada instance bot lain yang berjalan): %w", p, err)
+		}
+	}
+	return nil
+}
+
+// ResetSession performs a best-effort remote WhatsApp Logout to unlink the active companion
+// device from the primary phone, closes the SQLite store, and deletes all local session files.
+func ResetSession(ctx context.Context, cfg config.Config) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := os.Stat(cfg.SessionDBPath); err == nil {
+		tryUnlinkExistingSession(ctx, cfg.SessionDBPath)
+	}
+	if err := CleanSessionFiles(cfg); err != nil {
+		return err
+	}
+	log.Printf("[Auth] Sesi %s berhasil direset.", cfg.SessionDBPath)
+	return nil
+}
+
+func tryUnlinkExistingSession(ctx context.Context, dbPath string) {
+	logoutCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	container, err := NewSQLiteContainer(logoutCtx, dbPath, "SILENT")
+	if err != nil {
+		log.Printf("[Auth] Melewati unlink jarak jauh (store tidak terbaca: %v)", err)
+		return
+	}
+	defer func() {
+		_ = container.Close()
+	}()
+
+	dev, err := container.GetFirstDevice(logoutCtx)
+	if err != nil || dev == nil || dev.ID == nil {
+		return
+	}
+
+	cli := whatsmeow.NewClient(dev, waLog.Noop)
+	cli.EnableAutoReconnect = false
+	cli.InitialAutoReconnect = false
+	defer cli.Disconnect()
+
+	if err := cli.Connect(); err != nil {
+		log.Printf("[Auth] Unlink jarak jauh dilewati (%v); menghapus sesi lokal.", err)
+		return
+	}
+	if !cli.WaitForConnection(5 * time.Second) {
+		log.Printf("[Auth] Unlink jarak jauh timeout; menghapus sesi lokal.")
+		return
+	}
+	if err := cli.Logout(logoutCtx); err != nil {
+		log.Printf("[Auth] Unlink jarak jauh dilewati (%v); menghapus sesi lokal.", err)
+		return
+	}
+	log.Printf("[Auth] Perangkat berhasil di-unlink dari WhatsApp.")
 }
 
 func NewSQLiteContainer(ctx context.Context, dbPath, logLevel string) (*sqlstore.Container, error) {
@@ -97,10 +184,9 @@ func NewApp(parentCtx context.Context, cfg config.Config, cleanSession bool) (*A
 	}
 
 	if cleanSession {
-		if err := CleanSessionDB(cfg.SessionDBPath); err != nil {
-			return nil, fmt.Errorf("clean session db: %w", err)
+		if err := ResetSession(parentCtx, cfg); err != nil {
+			return nil, fmt.Errorf("reset session: %w", err)
 		}
-		log.Printf("[Auth] Sesi %s berhasil dibersihkan.", cfg.SessionDBPath)
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
@@ -146,6 +232,9 @@ func NewApp(parentCtx context.Context, cfg config.Config, cleanSession bool) (*A
 		cfg:     cfg,
 	}
 	hStore := hygiene.NewStore(cfg.DataDir, cfg.SeenJIDsFile)
+	if err := hStore.Load(); err != nil {
+		log.Printf("[Hygiene] Gagal memuat seen_jids.json: %v", err)
+	}
 	hMgr := hygiene.NewManager(hStore, waBackend, cfg.ChatRetention, cfg.CleanupInterval)
 	limiter := ratelimit.New(cfg.MaxChatsPerMinute, time.Minute)
 	mediaProc := media.NewProcessor(cfg)
@@ -232,9 +321,6 @@ func (a *App) onEvent(rawEvt any) {
 	switch evt := rawEvt.(type) {
 	case *events.Connected:
 		log.Printf("Bot connected successfully.")
-		if err := a.hygiene.Load(); err != nil {
-			log.Printf("[Hygiene] Gagal memuat seen_jids.json: %v", err)
-		}
 		go a.hygiene.EnsureAppStateKey(a.ctx)
 		a.hygiene.StartCleanupScheduler(a.ctx)
 
@@ -246,7 +332,7 @@ func (a *App) onEvent(rawEvt any) {
 	case *events.LoggedOut:
 		a.hygiene.CancelAppStateSync()
 		a.hygiene.StopCleanupScheduler()
-		log.Printf("Logged out. Perlu pairing ulang. (%s)", evt.PermanentDisconnectDescription())
+		log.Printf("Logged out. Perlu pairing ulang (%s). Jalankan dengan --clean atau --reset untuk menautkan ulang.", evt.PermanentDisconnectDescription())
 
 	case *events.StreamReplaced:
 		a.hygiene.CancelAppStateSync()
@@ -260,15 +346,36 @@ func (a *App) onEvent(rawEvt any) {
 		}
 
 	case *events.Message:
-		if a.stopping.Load() || evt.Message == nil || evt.Info.IsFromMe {
+		if a.stopping.Load() || evt.Message == nil {
 			return
 		}
 		chat := evt.Info.Chat
-		if chat.IsEmpty() || evt.Info.IsGroup || chat.Server == types.BroadcastServer || chat.IsBroadcastList() {
+		if chat.IsEmpty() || evt.Info.IsGroup || chat.Server == types.BroadcastServer || chat.IsBroadcastList() || a.isOwnChat(chat) {
+			return
+		}
+		if evt.Info.IsFromMe {
+			if evt.Message.GetProtocolMessage() == nil && evt.Message.GetSenderKeyDistributionMessage() == nil {
+				if ref := incomingEventToRef(evt); ref != nil {
+					a.hygiene.Store().RecordOutgoing(chat.String(), ref)
+				}
+			}
 			return
 		}
 		a.scheduler.Enqueue(chat.String(), evt)
 	}
+}
+
+func (a *App) isOwnChat(chat types.JID) bool {
+	if a.client == nil || a.client.Store == nil {
+		return false
+	}
+	if a.client.Store.ID != nil && chat.User == a.client.Store.ID.User && chat.Server == a.client.Store.ID.Server {
+		return true
+	}
+	if !a.client.Store.LID.IsEmpty() && chat.User == a.client.Store.LID.User && chat.Server == a.client.Store.LID.Server {
+		return true
+	}
+	return false
 }
 
 type waClientAdapter struct {
@@ -300,6 +407,25 @@ func (w *waClientAdapter) SendAppState(ctx context.Context, patch appstate.Patch
 	w.appStateMu.Lock()
 	defer w.appStateMu.Unlock()
 	return w.client.SendAppState(ctx, patch)
+}
+
+func (w *waClientAdapter) ResolveAltJID(ctx context.Context, jid types.JID) (types.JID, bool) {
+	if w.client == nil || w.client.Store == nil || w.client.Store.LIDs == nil {
+		return types.EmptyJID, false
+	}
+	switch jid.Server {
+	case types.HiddenUserServer:
+		pn, err := w.client.Store.LIDs.GetPNForLID(ctx, jid)
+		if err == nil && !pn.IsEmpty() {
+			return pn.ToNonAD(), true
+		}
+	case types.DefaultUserServer:
+		lid, err := w.client.Store.LIDs.GetLIDForPN(ctx, jid)
+		if err == nil && !lid.IsEmpty() {
+			return lid.ToNonAD(), true
+		}
+	}
+	return types.EmptyJID, false
 }
 
 func (w *waClientAdapter) MarkRead(ctx context.Context, chat, sender types.JID, msgID types.MessageID) {

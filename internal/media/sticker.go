@@ -26,7 +26,7 @@ const (
 	maxFFmpegOutputBytes  = 256 * 1024
 )
 
-var vstickerRegex = regexp.MustCompile(`^/vsticker(?:\s+(\d+(?:\.\d+)?))?$`)
+var vstickerRegex = regexp.MustCompile(`^\.sv(?:\s+(\d+(?:\.\d+)?))?$`)
 
 type UserError struct {
 	Message string
@@ -56,10 +56,10 @@ type VStickerParseResult struct {
 }
 
 func ParseVStickerCommand(body string) VStickerParseResult {
-	const formatErr = "Format salah. Gunakan: /vsticker atau /vsticker [detik]"
+	const formatErr = "Format salah. Gunakan: .sv atau .sv [detik]"
 	trimmed := strings.ToLower(strings.TrimSpace(body))
 	parts := strings.Fields(trimmed)
-	if len(parts) == 0 || parts[0] != "/vsticker" {
+	if len(parts) == 0 || parts[0] != ".sv" {
 		return VStickerParseResult{Valid: false, Error: formatErr}
 	}
 	if len(parts) == 1 {

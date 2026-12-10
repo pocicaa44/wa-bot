@@ -30,6 +30,7 @@ type ChatEntry struct {
 	LastActivity  int64       `json:"lastActivity"`
 	LastClearedAt int64       `json:"lastClearedAt"`
 	Archived      bool        `json:"archived"`
+	Deleted       bool        `json:"deleted,omitempty"`
 	LastMessage   *MessageRef `json:"lastMessage"`
 }
 
@@ -64,6 +65,9 @@ func NewStore(dataDir, filePath string) *Store {
 }
 
 func (s *Store) Load() error {
+	if err := s.Flush(); err != nil {
+		return err
+	}
 	if err := config.EnsureDir(s.dataDir); err != nil {
 		return err
 	}
@@ -145,6 +149,7 @@ func (s *Store) RecordIncoming(jid string, ref *MessageRef) bool {
 	existing, ok := s.entries[jid]
 	if ok {
 		existing.LastActivity = nowMs
+		existing.Deleted = false
 		if ref != nil {
 			existing.LastMessage = ref
 		}
@@ -154,6 +159,7 @@ func (s *Store) RecordIncoming(jid string, ref *MessageRef) bool {
 			LastActivity:  nowMs,
 			LastClearedAt: 0,
 			Archived:      false,
+			Deleted:       false,
 			LastMessage:   ref,
 		}
 	}
@@ -172,6 +178,7 @@ func (s *Store) RecordOutgoing(jid string, ref *MessageRef) {
 	s.mu.Lock()
 	if existing, ok := s.entries[jid]; ok {
 		existing.LastActivity = nowMs
+		existing.Deleted = false
 		existing.LastMessage = ref
 		s.scheduleSaveLocked()
 	}
@@ -191,6 +198,20 @@ func (s *Store) MarkCleared(jid string, clearedAtMs int64) {
 	s.mu.Lock()
 	if entry, ok := s.entries[jid]; ok {
 		entry.LastClearedAt = clearedAtMs
+		s.scheduleSaveLocked()
+	}
+	s.mu.Unlock()
+}
+
+// MarkDeleted records that the bot-side chat thread and history were deleted.
+// Archived is reset to false so a future message from the same user re-archives the reopened chat.
+func (s *Store) MarkDeleted(jid string, clearedAtMs int64) {
+	s.mu.Lock()
+	if entry, ok := s.entries[jid]; ok {
+		entry.LastClearedAt = clearedAtMs
+		entry.Deleted = true
+		entry.Archived = false
+		entry.LastMessage = nil
 		s.scheduleSaveLocked()
 	}
 	s.mu.Unlock()

@@ -25,12 +25,12 @@ const HelpMessage = "*WHATSAPP STICKER BOT*\n" +
 	"─────────────────────\n" +
 	"Ubah gambar, video, dan audio menjadi stiker WhatsApp secara otomatis.\n\n" +
 	"*PERINTAH UTAMA*\n" +
-	"• */sticker* (atau */stiker*)\n" +
+	"• *.s*\n" +
 	"  Kirim atau balas gambar untuk stiker statis, atau balas video untuk stiker dari frame pertama.\n\n" +
-	"• */vsticker* `[detik]`\n" +
-	"  Balas video/GIF untuk stiker bergerak.\n" +
+	"• *.sv* `[detik]`\n" +
+	"  Kirim atau balas video/GIF untuk stiker bergerak.\n" +
 	"  _Durasi stiker: 1-10 detik (default 10 detik)._\n\n" +
-	"• */ssticker* `[detik]` (atau */soundsticker*)\n" +
+	"• *.sa* `[detik]`\n" +
 	"  Kirim/balas video bersuara, atau pasangkan foto + audio/voice note untuk Sound Sticker.\n" +
 	"  _Durasi: 1-10 detik (default 10 detik). Video tanpa audio otomatis menjadi stiker bergerak._\n\n" +
 	"*UTILITAS*\n" +
@@ -40,7 +40,7 @@ const HelpMessage = "*WHATSAPP STICKER BOT*\n" +
 
 const FallbackMessage = "Maaf saya tidak mengerti, gunakan `/help` untuk melihat bantuan."
 
-const UncaptionedImageHint = "Kirim gambar dengan caption /sticker untuk membuat stiker, atau gunakan /help untuk melihat bantuan."
+const UncaptionedImageHint = "Kirim gambar dengan caption .s untuk membuat stiker, atau gunakan /help untuk melihat bantuan."
 
 type Messenger interface {
 	MarkRead(ctx context.Context, chat, sender types.JID, msgID types.MessageID)
@@ -158,10 +158,11 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 
 	rawText := extractText(content)
 	text := strings.ToLower(strings.TrimSpace(rawText))
+	firstToken := firstCommandToken(text)
 
-	isSoundSticker := isSoundStickerCmd(text)
-	isVSticker := strings.HasPrefix(text, "/vsticker")
-	isSticker := text == "/sticker" || text == "/stiker"
+	isSoundSticker := firstToken == ".sa"
+	isVSticker := firstToken == ".sv"
+	isSticker := text == ".s"
 	isCancel := text == "/cancel"
 	isHelp := text == "/help"
 	isStatus := text == "/status"
@@ -209,10 +210,12 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 	}
 }
 
-func isSoundStickerCmd(text string) bool {
-	return text == "/ssticker" || strings.HasPrefix(text, "/ssticker ") ||
-		text == "/soundsticker" || strings.HasPrefix(text, "/soundsticker ") ||
-		text == "/asticker" || strings.HasPrefix(text, "/asticker ")
+func firstCommandToken(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
 }
 
 func (h *Handler) sendTrackedText(ctx context.Context, chat types.JID, text string, quoted *events.Message) *hygiene.MessageRef {
@@ -304,7 +307,7 @@ func (h *Handler) handleSoundStickerCommand(ctx context.Context, evt *events.Mes
 		return
 	}
 
-	h.sendTrackedText(ctx, chat, "Kirim atau balas video, gambar, atau audio dengan perintah /ssticker.", evt)
+	h.sendTrackedText(ctx, chat, "Kirim atau balas video, gambar, atau audio dengan perintah .sa.", evt)
 }
 
 func (h *Handler) processVideoSoundSticker(ctx context.Context, evt *events.Message, videoMsg *waE2E.VideoMessage, duration float64, warning string) {
@@ -429,7 +432,7 @@ func (h *Handler) completePendingPhotoWithAudio(ctx context.Context, evt *events
 
 	pendingPhoto, ok := h.pending.Take(jidStr, senderStr)
 	if !ok || pendingPhoto.Kind != pendingKindPhoto {
-		h.sendTrackedText(ctx, chat, "Sesi foto sudah kedaluwarsa. Kirim ulang gambar dengan /ssticker.", evt)
+		h.sendTrackedText(ctx, chat, "Sesi foto sudah kedaluwarsa. Kirim ulang gambar dengan .sa.", evt)
 		return
 	}
 	defer media.SafeRemove(pendingPhoto.TempPath)
@@ -466,7 +469,7 @@ func (h *Handler) completePendingAudioWithPhoto(ctx context.Context, evt *events
 
 	pendingAudio, ok := h.pending.Take(jidStr, senderStr)
 	if !ok || pendingAudio.Kind != pendingKindAudio {
-		h.sendTrackedText(ctx, chat, "Sesi audio sudah kedaluwarsa. Balas audio dengan /ssticker lalu kirim gambar.", evt)
+		h.sendTrackedText(ctx, chat, "Sesi audio sudah kedaluwarsa. Balas audio dengan .sa lalu kirim gambar.", evt)
 		return
 	}
 	defer media.SafeRemove(pendingAudio.TempPath)
@@ -645,7 +648,7 @@ func (h *Handler) processVideoTask(ctx context.Context, evt *events.Message, med
 	if videoMsg == nil {
 		errText := "Media tidak didukung. Kirim video."
 		if isAnimated && mediaScope.GetImageMessage() != nil {
-			errText = "/vsticker hanya untuk video. Untuk gambar, gunakan /sticker."
+			errText = ".sv hanya untuk video. Untuk gambar, gunakan .s."
 		} else if mediaScope.GetConversation() != "" || mediaScope.GetExtendedTextMessage() != nil {
 			errText = "Balas sebuah video atau gambar dengan perintah ini."
 		}
@@ -712,7 +715,7 @@ func (h *Handler) processVideoTask(ctx context.Context, evt *events.Message, med
 		h.sendTrackedText(
 			ctx,
 			chat,
-			"Stiker statis dibuat dari frame pertama video. Gunakan /vsticker untuk stiker bergerak.",
+			"Stiker statis dibuat dari frame pertama video. Gunakan .sv untuk stiker bergerak.",
 			evt,
 		)
 	}

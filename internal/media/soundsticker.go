@@ -28,7 +28,7 @@ const (
 
 var (
 	ErrNoAudioTrack    = errors.New("media has no audio stream")
-	soundCmdArgPattern = regexp.MustCompile(`^/(?:ssticker|soundsticker|asticker)(?:\s+(\d+(?:\.\d+)?))?$`)
+	soundCmdArgPattern = regexp.MustCompile(`^\.sa(?:\s+(\d+(?:\.\d+)?))?$`)
 )
 
 type MediaProbeResult struct {
@@ -51,10 +51,10 @@ type SoundStickerAssets struct {
 }
 
 func ParseSoundStickerCommand(body string) VStickerParseResult {
-	const formatErr = "Format salah. Gunakan: /ssticker atau /ssticker [detik]"
+	const formatErr = "Format salah. Gunakan: .sa atau .sa [detik]"
 	trimmed := strings.ToLower(strings.TrimSpace(body))
 	parts := strings.Fields(trimmed)
-	if len(parts) == 0 || (parts[0] != "/ssticker" && parts[0] != "/soundsticker" && parts[0] != "/asticker") {
+	if len(parts) == 0 || parts[0] != ".sa" {
 		return VStickerParseResult{Valid: false, Error: formatErr}
 	}
 	if len(parts) == 1 {

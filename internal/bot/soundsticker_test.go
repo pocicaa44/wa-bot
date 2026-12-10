@@ -176,7 +176,7 @@ func TestHandlerSoundStickerScenarios(t *testing.T) {
 
 	// Scenario A: Video with audio -> single Sound Sticker sent
 	h.HandleMessage(ctx, makeDMMessage("SS1", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/ssticker 5")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sa 5")},
 	}))
 	if len(mm.soundStickers) != 1 || len(mm.stickers) != 0 {
 		t.Fatalf("Scenario A failed: soundStickers=%d stickers=%d texts=%+v", len(mm.soundStickers), len(mm.stickers), mm.texts)
@@ -185,17 +185,17 @@ func TestHandlerSoundStickerScenarios(t *testing.T) {
 	// Scenario C: Video without audio -> falls back to regular animated sticker (no Sound Sticker)
 	mc.videoSoundErr = media.ErrNoAudioTrack
 	h.HandleMessage(ctx, makeDMMessage("SS2", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/ssticker 5")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sa 5")},
 	}))
 	mc.videoSoundErr = nil
 	if len(mm.soundStickers) != 1 || len(mm.stickers) != 1 || !mm.stickers[0].animated {
 		t.Fatalf("Scenario C failed: soundStickers=%d stickers=%+v", len(mm.soundStickers), mm.stickers)
 	}
 
-	// Scenario B (2-step): Photo with /ssticker -> prompt, then audio -> single Sound Sticker
+	// Scenario B (2-step): Photo with .sa -> prompt, then audio -> single Sound Sticker
 	beforeTexts := len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("SS3A", &waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("/ssticker")},
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(".sa")},
 	}))
 	if len(mm.texts) != beforeTexts+1 {
 		t.Fatalf("expected pending photo prompt, got %+v", mm.texts[beforeTexts:])
@@ -207,10 +207,10 @@ func TestHandlerSoundStickerScenarios(t *testing.T) {
 		t.Fatalf("Scenario B (2-step) failed: expected 2 sound stickers, got %d (texts=%+v)", len(mm.soundStickers), mm.texts[beforeTexts:])
 	}
 
-	// Scenario B (1-step): Photo with /ssticker replying to audio -> single Sound Sticker
+	// Scenario B (1-step): Photo with .sa replying to audio -> single Sound Sticker
 	h.HandleMessage(ctx, makeDMMessage("SS4", &waE2E.Message{
 		ImageMessage: &waE2E.ImageMessage{
-			Caption: proto.String("/soundsticker 4"),
+			Caption: proto.String(".sa 4"),
 			ContextInfo: &waE2E.ContextInfo{
 				QuotedMessage: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{}},
 			},
@@ -225,7 +225,7 @@ func TestHandlerSoundStickerScenarios(t *testing.T) {
 	beforeTexts = len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("SS5", &waE2E.Message{
 		ImageMessage: &waE2E.ImageMessage{
-			Caption: proto.String("/ssticker"),
+			Caption: proto.String(".sa"),
 			ContextInfo: &waE2E.ContextInfo{
 				QuotedMessage: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{}},
 			},
@@ -240,7 +240,7 @@ func TestHandlerSoundStickerScenarios(t *testing.T) {
 	mm.sendSoundErr = errors.New("upload timeout")
 	beforeTexts = len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("SS6", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/ssticker")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sa")},
 	}))
 	mm.sendSoundErr = nil
 	if len(mm.texts) != beforeTexts+1 || mm.texts[beforeTexts].text != "Gagal membuat Sound Sticker. Coba media lain." {
@@ -249,7 +249,7 @@ func TestHandlerSoundStickerScenarios(t *testing.T) {
 
 	// /cancel clears pending association
 	h.HandleMessage(ctx, makeDMMessage("SS7A", &waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("/ssticker")},
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(".sa")},
 	}))
 	beforeTexts = len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("SS7B", &waE2E.Message{

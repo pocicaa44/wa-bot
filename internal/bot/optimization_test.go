@@ -105,7 +105,7 @@ func TestMediaProcessingDoesNotBlockUnrelatedChats(t *testing.T) {
 
 	// Chat A starts a slow video sticker conversion
 	sched.Enqueue("628000000001@s.whatsapp.net", makeDMMessageForChat("628000000001", "V1", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/vsticker 5")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv 5")},
 	}))
 	<-mediaStarted
 
@@ -151,7 +151,7 @@ func TestHandlerRejectsOverDurationMediaBeforeDownload(t *testing.T) {
 
 	h.HandleMessage(context.Background(), makeDMMessage("DUR1", &waE2E.Message{
 		VideoMessage: &waE2E.VideoMessage{
-			Caption: proto.String("/vsticker 5"),
+			Caption: proto.String(".sv 5"),
 			Seconds: proto.Uint32(300),
 		},
 	}))
@@ -408,7 +408,7 @@ func TestOptimizationRealisticWorkloadsAndMetrics(t *testing.T) {
 
 	// 3. Image-to-sticker conversion (1920x1080 PNG -> 512x512 WebP, file-backed)
 	sched.Enqueue("628222220001@s.whatsapp.net", makeDMMessageForChat("628222220001", "IMG1", &waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Caption: proto.String("/sticker")},
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(".s")},
 	}))
 	sched.Wait()
 	imgSnap := mon.Capture()
@@ -416,7 +416,7 @@ func TestOptimizationRealisticWorkloadsAndMetrics(t *testing.T) {
 
 	// 4. Video-to-animated-sticker conversion (5s 720p MP4 -> 512x512 animated WebP)
 	sched.Enqueue("628222220002@s.whatsapp.net", makeDMMessageForChat("628222220002", "VID1", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/vsticker 5")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv 5")},
 	}))
 	sched.Wait()
 	vidSnap := mon.Capture()
@@ -427,11 +427,11 @@ func TestOptimizationRealisticWorkloadsAndMetrics(t *testing.T) {
 
 	// 5. Audio Sticker (Sound Sticker) generation (video+audio AND photo+audio)
 	sched.Enqueue("628222220003@s.whatsapp.net", makeDMMessageForChat("628222220003", "SS1", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/ssticker 4")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sa 4")},
 	}))
 	sched.Enqueue("628222220004@s.whatsapp.net", makeDMMessageForChat("628222220004", "SS2", &waE2E.Message{
 		ImageMessage: &waE2E.ImageMessage{
-			Caption: proto.String("/ssticker 4"),
+			Caption: proto.String(".sa 4"),
 			ContextInfo: &waE2E.ContextInfo{
 				QuotedMessage: &waE2E.Message{AudioMessage: &waE2E.AudioMessage{}},
 			},
@@ -448,7 +448,7 @@ func TestOptimizationRealisticWorkloadsAndMetrics(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		chatNum := fmt.Sprintf("62833333000%d", i)
 		sched.Enqueue(chatNum+"@s.whatsapp.net", makeDMMessageForChat(chatNum, fmt.Sprintf("CONC_%d", i), &waE2E.Message{
-			VideoMessage: &waE2E.VideoMessage{Caption: proto.String("/vsticker 3")},
+			VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv 3")},
 		}))
 	}
 	sched.Wait()
