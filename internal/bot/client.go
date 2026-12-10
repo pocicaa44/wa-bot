@@ -270,10 +270,14 @@ func NewApp(parentCtx context.Context, cfg config.Config, cleanSession bool) (*A
 }
 
 func (a *App) Start() error {
-	a.monitor.Start(a.ctx)
 	if a.client.Store.ID == nil {
-		return LinkDevice(a.ctx, a.client, a.cfg)
+		if err := LinkDevice(a.ctx, a.client, a.cfg); err != nil {
+			return err
+		}
+		a.monitor.Start(a.ctx)
+		return nil
 	}
+	a.monitor.Start(a.ctx)
 	if err := a.client.Connect(); err != nil {
 		return fmt.Errorf("connect whatsapp client: %w", err)
 	}

@@ -7,14 +7,17 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
+	"rsc.io/qr"
 
 	"whatsapp-sticker-bot/internal/config"
 	"whatsapp-sticker-bot/internal/hygiene"
@@ -552,5 +555,147 @@ func TestPromptLineCtxHonorsCancellation(t *testing.T) {
 	var out bytes.Buffer
 	if _, err := promptLineCtx(ctx, pr, &out, "Prompt: "); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func decodeANSILineToHalfPixels(t *testing.T, line string) (topRow, botRow []bool) {
+	t.Helper()
+	if !strings.HasSuffix(line, ansiQRReset) {
+		t.Fatalf("line missing ANSI reset suffix: %q", line)
+	}
+	fgBlack := false
+	bgBlack := false
+	for i := 0; i < len(line); {
+		if line[i] == '\x1b' && i+1 < len(line) && line[i+1] == '[' {
+			end := strings.IndexByte(line[i:], 'm')
+			if end < 0 {
+				t.Fatalf("unterminated ANSI escape in line: %q", line)
+			}
+			seq := line[i : i+end+1]
+			switch seq {
+			case ansiQRInit:
+				fgBlack = true
+				bgBlack = false
+			case ansiQRBlackBG:
+				bgBlack = true
+			case ansiQRWhiteBG:
+				bgBlack = false
+			case ansiQRReset:
+				fgBlack = false
+				bgBlack = false
+			default:
+				t.Fatalf("unexpected ANSI sequence %q", seq)
+			}
+			i += end + 1
+			continue
+		}
+
+		r, width := utf8.DecodeRuneInString(line[i:])
+		switch r {
+		case ' ':
+			topRow = append(topRow, bgBlack)
+			botRow = append(botRow, bgBlack)
+		case '▀':
+			topRow = append(topRow, fgBlack)
+			botRow = append(botRow, bgBlack)
+		case '▄':
+			topRow = append(topRow, bgBlack)
+			botRow = append(botRow, fgBlack)
+		default:
+			t.Fatalf("unexpected glyph %q in colored QR line", r)
+		}
+		i += width
+	}
+	return topRow, botRow
+}
+
+func TestRenderQRCodePixelAccurateAndCompact(t *testing.T) {
+	// Realistic ~205-byte WhatsApp Multi-Device QR payload.
+	payload := "2@abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/==,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=,CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=,1"
+	expected, err := qr.Encode(payload, qr.L)
+	if err != nil {
+		t.Fatalf("qr.Encode failed: %v", err)
+	}
+
+	var colored bytes.Buffer
+	cols, rows, err := renderQRCode(&colored, payload, defaultQRQuietZone, true)
+	if err != nil {
+		t.Fatalf("renderQRCode colored failed: %v", err)
+	}
+	if cols > 80 {
+		t.Fatalf("expected QR width <= 80 cols for standard terminal, got %d", cols)
+	}
+
+	lines := strings.Split(strings.TrimSuffix(colored.String(), "\n"), "\n")
+	if len(lines) != rows {
+		t.Fatalf("expected %d lines, got %d", rows, len(lines))
+	}
+
+	var pixels [][]bool
+	for rowIdx, line := range lines {
+		top, bot := decodeANSILineToHalfPixels(t, line)
+		if len(top) != cols || len(bot) != cols {
+			t.Fatalf("row %d: expected %d visible cols, got top=%d bot=%d", rowIdx, cols, len(top), len(bot))
+		}
+		pixels = append(pixels, top, bot)
+	}
+
+	// Verify every single rendered pixel (including top/bottom/left/right quiet zones) matches qr.Code exactly.
+	for py, row := range pixels {
+		qy := py - defaultQRQuietZone
+		for px, isBlack := range row {
+			qx := px - defaultQRQuietZone
+			want := expected.Black(qx, qy)
+			if isBlack != want {
+				t.Fatalf("pixel mismatch at qr(%d,%d) rendered(%d,%d): got black=%t, want %t", qx, qy, px, py, isBlack, want)
+			}
+		}
+	}
+
+	// Specifically verify no black bottom bar in quiet zone (regression against qrterminal/v3).
+	for px, isBlack := range pixels[len(pixels)-1] {
+		if isBlack {
+			t.Fatalf("bottom quiet zone row has black pixel at x=%d", px)
+		}
+	}
+
+	// Verify plain-text NO_COLOR mode also decodes cleanly without ANSI escapes or black borders.
+	var plain bytes.Buffer
+	pCols, pRows, err := renderQRCode(&plain, payload, defaultQRQuietZone, false)
+	if err != nil {
+		t.Fatalf("renderQRCode plain failed: %v", err)
+	}
+	if pCols != cols || pRows != rows {
+		t.Fatalf("plain dimensions (%dx%d) != colored (%dx%d)", pCols, pRows, cols, rows)
+	}
+	if strings.Contains(plain.String(), "\x1b[") {
+		t.Fatal("plain QR must not contain ANSI escape sequences")
+	}
+	plainLines := strings.Split(strings.TrimSuffix(plain.String(), "\n"), "\n")
+	if plainLines[0] != strings.Repeat("█", pCols) || plainLines[len(plainLines)-1] != strings.Repeat("█", pCols) {
+		t.Fatal("plain QR top and bottom quiet zone borders must be solid white blocks")
+	}
+
+	// Verify empty payload fails gracefully instead of panicking.
+	if _, _, err := RenderQRCode(&plain, ""); err == nil {
+		t.Fatal("expected error for empty QR payload")
+	}
+
+	// Verify NO_COLOR disables ANSI escape sequences via RenderQRCode.
+	t.Setenv("NO_COLOR", "1")
+	var noColorBuf bytes.Buffer
+	if _, _, err := RenderQRCode(&noColorBuf, payload); err != nil {
+		t.Fatalf("RenderQRCode with NO_COLOR failed: %v", err)
+	}
+	if strings.Contains(noColorBuf.String(), "\x1b[") {
+		t.Fatal("expected NO_COLOR=1 to disable ANSI codes")
+	}
+
+	// Verify header formatting.
+	if h := formatQRHeader(1, 60*time.Second); !strings.Contains(h, "~60s") {
+		t.Fatalf("unexpected initial header: %q", h)
+	}
+	if h := formatQRHeader(2, 20*time.Second); !strings.Contains(h, "#2") || !strings.Contains(h, "~20s") {
+		t.Fatalf("unexpected refresh header: %q", h)
 	}
 }
