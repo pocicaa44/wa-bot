@@ -7,11 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -25,8 +23,6 @@ const (
 	staticFFmpegTimeout   = 30 * time.Second
 	maxFFmpegOutputBytes  = 256 * 1024
 )
-
-var vstickerRegex = regexp.MustCompile(`^\.sv(?:\s+(\d+(?:\.\d+)?))?$`)
 
 type UserError struct {
 	Message string
@@ -46,44 +42,6 @@ func IsUserError(err error) (string, bool) {
 		return ue.Message, true
 	}
 	return "", false
-}
-
-type VStickerParseResult struct {
-	Valid    bool
-	Duration float64
-	Warning  string
-	Error    string
-}
-
-func ParseVStickerCommand(body string) VStickerParseResult {
-	const formatErr = "Format salah. Gunakan: .sv atau .sv [detik]"
-	trimmed := strings.ToLower(strings.TrimSpace(body))
-	parts := strings.Fields(trimmed)
-	if len(parts) == 0 || parts[0] != ".sv" {
-		return VStickerParseResult{Valid: false, Error: formatErr}
-	}
-	if len(parts) == 1 {
-		return VStickerParseResult{Valid: true, Duration: 10}
-	}
-	if len(parts) > 2 || !vstickerRegex.MatchString(trimmed) {
-		return VStickerParseResult{Valid: false, Error: formatErr}
-	}
-
-	duration, err := strconv.ParseFloat(parts[1], 64)
-	if err != nil || math.IsNaN(duration) || math.IsInf(duration, 0) {
-		return VStickerParseResult{Valid: false, Error: formatErr}
-	}
-	if duration < 1 {
-		return VStickerParseResult{Valid: false, Error: "Durasi minimal 1 detik."}
-	}
-	if duration > 10 {
-		return VStickerParseResult{
-			Valid:    true,
-			Duration: 10,
-			Warning:  "Durasi maksimal 10 detik. Menggunakan 10 detik pertama.",
-		}
-	}
-	return VStickerParseResult{Valid: true, Duration: duration}
 }
 
 type OpMetrics struct {
@@ -234,36 +192,141 @@ func (p *Processor) TempFilePath(prefix, ext string) string {
 	return filepath.Join(p.cfg.TmpDir, name)
 }
 
+func (p *Processor) resolvePackMeta(pack, author string) (string, string) {
+	packName := strings.TrimSpace(pack)
+	if packName == "" {
+		packName = p.cfg.PackName
+	}
+	packPub := strings.TrimSpace(author)
+	if packPub == "" {
+		packPub = p.cfg.PackPublisher
+	}
+	return packName, packPub
+}
+
+func (p *Processor) buildImageStickerFFmpegArgs(inputPath, outPath string, opts ImageStickerOptions) []string {
+	size := p.cfg.StickerSize
+	if size <= 0 {
+		size = config.DefaultStickerSize
+	}
+	q := opts.Quality
+	if q < 1 || q > 100 {
+		q = p.cfg.StickerQuality
+		if q < 1 || q > 100 {
+			q = config.DefaultStickerQuality
+		}
+	}
+	fit := strings.ToLower(strings.TrimSpace(opts.Fit))
+	if fit == "" {
+		fit = strings.ToLower(strings.TrimSpace(p.cfg.StickerFit))
+	}
+	if fit == "" {
+		fit = "crop"
+	}
+
+	var pre []string
+	switch opts.Rot {
+	case 90:
+		pre = append(pre, "transpose=1")
+	case 180:
+		pre = append(pre, "hflip", "vflip")
+	case 270:
+		pre = append(pre, "transpose=2")
+	}
+	switch opts.Flip {
+	case "h":
+		pre = append(pre, "hflip")
+	case "v":
+		pre = append(pre, "vflip")
+	}
+
+	var fitChain string
+	switch fit {
+	case "full", "contain":
+		fitChain = fmt.Sprintf(
+			"scale=%d:%d:force_original_aspect_ratio=decrease,format=rgba,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
+			size, size, size, size,
+		)
+	case "fill":
+		fitChain = fmt.Sprintf("scale=%d:%d,format=rgba", size, size)
+	default: // crop, circle
+		fitChain = fmt.Sprintf(
+			"scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,format=rgba",
+			size, size, size, size,
+		)
+	}
+	pre = append(pre, fitChain)
+	fgChain := strings.Join(pre, ",")
+
+	const circleFilter = "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*clip(min(W,H)/2-hypot(X-W/2+0.5,Y-H/2+0.5),0,1)'"
+
+	args := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
+	args = append(args, "-i", inputPath)
+
+	if opts.BG != "" {
+		post := "overlay=shortest=1:format=auto,format=rgba"
+		if fit == "circle" {
+			post += "," + circleFilter
+		}
+		fc := fmt.Sprintf(
+			"[0:v]%s[fg];color=c=%s:s=%dx%d:d=1,format=rgba[bg];[bg][fg]%s[out]",
+			fgChain, opts.BG, size, size, post,
+		)
+		args = append(args, "-filter_complex", fc, "-map", "[out]")
+	} else {
+		vf := fgChain
+		if fit == "circle" {
+			vf += "," + circleFilter
+		}
+		args = append(args, "-vf", vf)
+	}
+
+	args = append(args,
+		"-c:v", "libwebp",
+		"-lossless", "0",
+		"-q:v", strconv.Itoa(q),
+		"-frames:v", "1",
+		"-map_metadata", "-1",
+		outPath,
+	)
+	return args
+}
+
 // ConvertImageFileToSticker converts an image on disk directly into a 512x512 WebP sticker
-// with EXIF metadata without loading the full source image into memory.
+// using default configuration options.
 func (p *Processor) ConvertImageFileToSticker(ctx context.Context, inputPath string) ([]byte, error) {
+	opts := DefaultImageStickerOptions()
+	if p.cfg.StickerFit != "" {
+		opts.Fit = p.cfg.StickerFit
+	}
+	if p.cfg.StickerQuality > 0 {
+		opts.Quality = p.cfg.StickerQuality
+	}
+	return p.ConvertImageFileToStickerWithOptions(ctx, inputPath, opts)
+}
+
+// ConvertImageFileToStickerWithOptions converts an image on disk into a 512x512 WebP sticker
+// honoring fit, bg, nobg, flip, rot, q, pack, and author options.
+func (p *Processor) ConvertImageFileToStickerWithOptions(ctx context.Context, inputPath string, opts ImageStickerOptions) ([]byte, error) {
 	if err := config.EnsureDir(p.cfg.TmpDir); err != nil {
 		return nil, err
 	}
 	var result []byte
 	err := p.submitJob(ctx, "image_sticker", fileSizeBytes(inputPath), func(runCtx context.Context) (int64, error) {
+		workInput := inputPath
+		if opts.NoBG {
+			nobgPath := p.TempFilePath("nobg_out", ".png")
+			defer SafeRemove(nobgPath)
+			if err := p.removeBackground(runCtx, inputPath, nobgPath); err != nil {
+				return 0, err
+			}
+			workInput = nobgPath
+		}
+
 		outPath := p.TempFilePath("img_out", ".webp")
 		defer SafeRemove(outPath)
 
-		size := p.cfg.StickerSize
-		vf := fmt.Sprintf("scale=%d:%d", size, size)
-		if p.cfg.StickerFit == "contain" {
-			vf = fmt.Sprintf(
-				"scale=%d:%d:force_original_aspect_ratio=decrease,format=rgba,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=0x00000000",
-				size, size, size, size,
-			)
-		}
-
-		args := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
-		args = append(args,
-			"-i", inputPath,
-			"-vf", vf,
-			"-c:v", "libwebp",
-			"-lossless", "0",
-			"-q:v", strconv.Itoa(p.cfg.StickerQuality),
-			"-frames:v", "1",
-			outPath,
-		)
+		args := p.buildImageStickerFFmpegArgs(workInput, outPath, opts)
 		if err := p.runFFmpeg(runCtx, args, staticFFmpegTimeout); err != nil {
 			return 0, err
 		}
@@ -274,7 +337,8 @@ func (p *Processor) ConvertImageFileToSticker(ctx context.Context, inputPath str
 		if err != nil {
 			return 0, err
 		}
-		result = AddStickerMetadata(raw, p.cfg.PackName, p.cfg.PackPublisher)
+		packName, packPub := p.resolvePackMeta(opts.Pack, opts.Author)
+		result = AddStickerMetadata(raw, packName, packPub)
 		return int64(len(result)), nil
 	})
 	if err != nil {
@@ -296,40 +360,99 @@ func (p *Processor) ConvertImageToSticker(ctx context.Context, imgBytes []byte) 
 	return p.ConvertImageFileToSticker(ctx, inPath)
 }
 
+func (p *Processor) ConvertImageToStickerWithOptions(ctx context.Context, imgBytes []byte, opts ImageStickerOptions) ([]byte, error) {
+	if err := config.EnsureDir(p.cfg.TmpDir); err != nil {
+		return nil, err
+	}
+	inPath := p.TempFilePath("img_in", ".img")
+	defer SafeRemove(inPath)
+
+	if err := os.WriteFile(inPath, imgBytes, 0o600); err != nil {
+		return nil, err
+	}
+	return p.ConvertImageFileToStickerWithOptions(ctx, inPath, opts)
+}
+
 func (p *Processor) ConvertToVideoSticker(ctx context.Context, inputPath, outputPath string, duration float64) error {
+	opts := DefaultVideoStickerOptions()
+	if duration > 0 {
+		opts.Duration = duration
+	}
+	return p.ConvertToVideoStickerWithOptions(ctx, inputPath, outputPath, opts)
+}
+
+func (p *Processor) ConvertToVideoStickerWithOptions(ctx context.Context, inputPath, outputPath string, opts VideoStickerOptions) error {
+	if opts.Duration <= 0 {
+		opts.Duration = 5
+	}
+	if opts.FPS < 5 || opts.FPS > 24 {
+		opts.FPS = 15
+	}
+	if opts.Fit == "" {
+		opts.Fit = "crop"
+	}
+	if opts.Speed <= 0 {
+		opts.Speed = 1
+	}
+	if opts.Quality < 1 || opts.Quality > 100 {
+		opts.Quality = 50
+	}
+
+	maxBytes := p.cfg.MaxAnimatedStickerBytes
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultMaxAnimatedStickerBytes
+	}
+
 	return p.submitJob(ctx, "video_sticker", fileSizeBytes(inputPath), func(runCtx context.Context) (int64, error) {
 		if probe, err := p.ProbeMedia(runCtx, inputPath); err == nil {
 			if durErr := p.validateInputDuration(probe.DurationSec); durErr != nil {
 				return 0, durErr
 			}
+			if opts.Start > 0 && probe.DurationSec > 0 && opts.Start >= probe.DurationSec {
+				return 0, NewUserError("Titik start melebihi durasi video.")
+			}
 		}
 
 		const failMsg = "Gagal membuat stiker video. Coba video lain."
-		if err := p.encodeAnimatedWebP(runCtx, inputPath, outputPath, duration, 15, 60); err != nil {
-			return 0, err
+		type passCfg struct {
+			fps int
+			qv  int
 		}
-		size, err := assertValidOutput(outputPath, failMsg)
-		if err != nil {
-			return 0, err
+		attempts := []passCfg{{fps: opts.FPS, qv: opts.Quality}}
+		candidates := []passCfg{
+			{fps: min(opts.FPS, 10), qv: min(opts.Quality, 35)},
+			{fps: min(opts.FPS, 8), qv: min(opts.Quality, 25)},
+		}
+		for _, cand := range candidates {
+			prev := attempts[len(attempts)-1]
+			if cand.fps < prev.fps || cand.qv < prev.qv {
+				attempts = append(attempts, cand)
+			}
 		}
 
-		if size > p.cfg.MaxStickerBytes {
-			if err := p.encodeAnimatedWebP(runCtx, inputPath, outputPath, duration, 10, 45); err != nil {
+		var size int64
+		for _, att := range attempts {
+			if err := p.encodeAnimatedWebP(runCtx, inputPath, outputPath, opts, att.fps, att.qv); err != nil {
 				return 0, err
 			}
+			var err error
 			size, err = assertValidOutput(outputPath, failMsg)
 			if err != nil {
 				return 0, err
 			}
-			if size > p.cfg.MaxStickerBytes {
-				return 0, NewUserError("Video terlalu besar untuk dijadikan stiker. Coba video yang lebih pendek.")
+			if size <= maxBytes {
+				return size, nil
 			}
 		}
-		return size, nil
+		return 0, NewUserError("Video terlalu besar (>500 KB) untuk dijadikan stiker. Coba turunkan dur=, fps=, atau q=.")
 	})
 }
 
 func (p *Processor) ConvertToStaticSticker(ctx context.Context, inputPath, outputPath string) error {
+	return p.ConvertToStaticStickerWithOptions(ctx, inputPath, outputPath, DefaultImageStickerOptions())
+}
+
+func (p *Processor) ConvertToStaticStickerWithOptions(ctx context.Context, inputPath, outputPath string, opts ImageStickerOptions) error {
 	return p.submitJob(ctx, "video_static_sticker", fileSizeBytes(inputPath), func(runCtx context.Context) (int64, error) {
 		if probe, err := p.ProbeMedia(runCtx, inputPath); err == nil {
 			if durErr := p.validateInputDuration(probe.DurationSec); durErr != nil {
@@ -337,14 +460,29 @@ func (p *Processor) ConvertToStaticSticker(ctx context.Context, inputPath, outpu
 			}
 		}
 
-		size := p.cfg.StickerSize
-		args := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
-		args = append(args,
-			"-i", inputPath,
-			"-vframes", "1",
-			"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d", size, size, size, size),
-			outputPath,
-		)
+		framePath := p.TempFilePath("vsticker_frame", ".png")
+		defer SafeRemove(framePath)
+
+		frameArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
+		frameArgs = append(frameArgs, "-i", inputPath, "-frames:v", "1", framePath)
+		if err := p.runFFmpeg(runCtx, frameArgs, staticFFmpegTimeout); err != nil {
+			return 0, err
+		}
+		if _, err := assertValidOutput(framePath, "Gagal membuat stiker. Coba video lain."); err != nil {
+			return 0, err
+		}
+
+		workInput := framePath
+		if opts.NoBG {
+			nobgPath := p.TempFilePath("vsticker_nobg", ".png")
+			defer SafeRemove(nobgPath)
+			if err := p.removeBackground(runCtx, framePath, nobgPath); err != nil {
+				return 0, err
+			}
+			workInput = nobgPath
+		}
+
+		args := p.buildImageStickerFFmpegArgs(workInput, outputPath, opts)
 		if err := p.runFFmpeg(runCtx, args, staticFFmpegTimeout); err != nil {
 			return 0, err
 		}
@@ -352,30 +490,56 @@ func (p *Processor) ConvertToStaticSticker(ctx context.Context, inputPath, outpu
 	})
 }
 
-func (p *Processor) encodeAnimatedWebP(ctx context.Context, inputPath, outputPath string, duration float64, fps, qv int) error {
+func formatFFmpegSec(sec float64) string {
+	return strconv.FormatFloat(sec, 'f', -1, 64)
+}
+
+func (p *Processor) encodeAnimatedWebP(ctx context.Context, inputPath, outputPath string, opts VideoStickerOptions, fps, qv int) error {
 	size := p.cfg.StickerSize
-	scaleFilter := fmt.Sprintf(
-		"scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d",
-		size, size, size, size, fps,
-	)
-	durStr := strconv.FormatFloat(duration, 'f', -1, 64)
+	if size <= 0 {
+		size = config.DefaultStickerSize
+	}
 
-	primaryArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
-	primaryArgs = append(primaryArgs,
-		"-i", inputPath,
-		"-t", durStr,
-		"-vf", scaleFilter,
-		"-c:v", "libwebp_anim",
-		"-lossless", "0",
-		"-compression_level", "3",
-		"-q:v", strconv.Itoa(qv),
-		"-loop", "0",
-		"-an",
-		"-map_metadata", "-1",
-		outputPath,
-	)
+	var vfParts []string
+	if opts.Speed > 0 && opts.Speed != 1.0 {
+		vfParts = append(vfParts, fmt.Sprintf("setpts=PTS/%.4f", opts.Speed))
+	}
+	if opts.Fit == "full" || opts.Fit == "contain" {
+		vfParts = append(vfParts, fmt.Sprintf(
+			"scale=%d:%d:force_original_aspect_ratio=decrease,format=rgba,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=%d",
+			size, size, size, size, fps,
+		))
+	} else {
+		vfParts = append(vfParts, fmt.Sprintf(
+			"scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=rgba",
+			size, size, size, size, fps,
+		))
+	}
+	scaleFilter := strings.Join(vfParts, ",")
+	durStr := formatFFmpegSec(opts.Duration)
 
-	err := p.runFFmpeg(ctx, primaryArgs, animatedFFmpegTimeout)
+	buildArgs := func(encoder string) []string {
+		args := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
+		if opts.Start > 0 {
+			args = append(args, "-ss", formatFFmpegSec(opts.Start))
+		}
+		args = append(args,
+			"-i", inputPath,
+			"-t", durStr,
+			"-vf", scaleFilter,
+			"-c:v", encoder,
+			"-lossless", "0",
+			"-compression_level", "3",
+			"-q:v", strconv.Itoa(qv),
+			"-loop", "0",
+			"-an",
+			"-map_metadata", "-1",
+			outputPath,
+		)
+		return args
+	}
+
+	err := p.runFFmpeg(ctx, buildArgs("libwebp_anim"), animatedFFmpegTimeout)
 	if err == nil {
 		return nil
 	}
@@ -389,21 +553,7 @@ func (p *Processor) encodeAnimatedWebP(ctx context.Context, inputPath, outputPat
 		return err
 	}
 
-	fallbackArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
-	fallbackArgs = append(fallbackArgs,
-		"-i", inputPath,
-		"-t", durStr,
-		"-vf", scaleFilter,
-		"-c:v", "libwebp",
-		"-lossless", "0",
-		"-compression_level", "3",
-		"-q:v", strconv.Itoa(qv),
-		"-loop", "0",
-		"-an",
-		"-map_metadata", "-1",
-		outputPath,
-	)
-	return p.runFFmpeg(ctx, fallbackArgs, animatedFFmpegTimeout)
+	return p.runFFmpeg(ctx, buildArgs("libwebp"), animatedFFmpegTimeout)
 }
 
 type limitedBuffer struct {

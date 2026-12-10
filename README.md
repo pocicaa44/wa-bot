@@ -47,9 +47,16 @@ To unlink and clear the session without immediately re-pairing (exit after reset
 
 ## Commands (DM Only)
 
-- `.s` — Send or reply to an image for a static WebP sticker, or reply to a video for a static first-frame sticker.
-- `.sv [seconds]` — Send or reply to a video/GIF for an animated WebP sticker (output 1–10s, default 10s).
-- `.sa [seconds]` — Create a WhatsApp Sound Sticker from a video with audio, or by pairing a photo with an audio/voice note (videos without audio automatically fall back to a regular animated sticker).
+- `.s [args]` — Static WebP sticker from an image or the first frame of a video.
+  - `fit=crop|full|circle` (default: `crop`)
+  - `bg=none|white|black|#hex` (default: `none`)
+  - `nobg=1|true|on` (default: `0`; uses `REMBG_API_URL`/`REMBG_PATH` if configured, else built-in lightweight remover)
+  - `flip=h|v`, `rot=90|180|270`, `q=1-100` (default: `90`)
+- `.sv [args]` — Animated WebP sticker from a video/GIF (<= 500 KB).
+  - `start=<sec|mm:ss>` (default: `0`), `dur=1-15` (default: `5`), `fps=5-24` (default: `15`), `fit=crop|full` (default: `crop`), `speed=0.5-3` (default: `1`), `q=1-100` (default: `50`)
+- `.sa [args]` — WhatsApp Sound Sticker from a video with audio or paired photo + audio/voice note (< 1 MB audio; silent videos fall back to animated stickers).
+  - `start=<sec|mm:ss>` (default: `0`), `dur=1-120+` (default: `5`), `vol=0.5-5` (default: `1`), `kb=8-64` (default: `24`), `speed=0.5-2` (default: `1`), `fx=bass|echo|chipmunk|robot` (default: `none`)
+- **Universal EXIF arguments (`.s`, `.sv`, `.sa`):** `pack="Pack Name"` and `author="Author Name"`.
 - `/cancel` — Cancel a pending photo/audio Sound Sticker pairing.
 - `/help` — Show command menu.
 - `/status` — Check bot readiness (`ready`).
@@ -67,7 +74,9 @@ Configuration can be set via environment variables or a `.env` file in the proje
 | `SESSION_DB_PATH` | `./auth_info/whatsmeow.db` | SQLite session store path |
 | `PACK_NAME` | `sm1` | Sticker EXIF pack name |
 | `PACK_PUBLISHER` | `@imagoodppl` | Sticker EXIF pack publisher |
-| `STICKER_FIT` | `fill` | Static image resize mode: `fill` or `contain` |
+| `STICKER_FIT` | `crop` | Default static image resize mode: `crop`, `full`, `circle`, or `fill` |
+| `REMBG_API_URL` | empty (built-in fallback) | Optional local `rembg` HTTP API endpoint (e.g. `http://127.0.0.1:5100/api/remove`) for `nobg=1` |
+| `REMBG_PATH` | empty (built-in fallback) | Optional local `rembg` CLI binary path for `nobg=1` |
 | `MEDIA_WORKERS` | `1` | Max concurrent media/FFmpeg conversion jobs (legacy alias: `MAX_CONCURRENT_FFMPEG`) |
 | `MEDIA_QUEUE_MAX_SIZE` | `16` | Bounded pending media job queue capacity |
 | `FFMPEG_THREADS` | `2` | FFmpeg `-threads` and `-filter_threads` cap per job |

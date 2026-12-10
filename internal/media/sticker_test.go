@@ -22,11 +22,11 @@ func TestParseVStickerCommand(t *testing.T) {
 		warning bool
 		errSub  string
 	}{
-		{".sv", true, 10, false, ""},
-		{"  .SV  ", true, 10, false, ""},
-		{".sv 5", true, 5, false, ""},
+		{".sv", true, 5, false, ""},
+		{"  .SV  ", true, 5, false, ""},
+		{".sv 7", true, 7, false, ""},
 		{".sv 2.5", true, 2.5, false, ""},
-		{".sv 15", true, 10, true, ""},
+		{".sv 20", true, 15, true, ""},
 		{".sv 0.5", false, 0, false, "minimal 1 detik"},
 		{".sv 0", false, 0, false, "minimal 1 detik"},
 		{".sv abc", false, 0, false, "Format salah"},
@@ -185,5 +185,36 @@ func TestConvertImageAndVideoWithRealFFmpeg(t *testing.T) {
 	containMeta, err := ExtractStickerMetadata(containBytes)
 	if err != nil || containMeta.PackName != "sm1" {
 		t.Fatalf("contain sticker metadata invalid: %+v err=%v", containMeta, err)
+	}
+
+	// 7. Test .s full argument pipeline: fit=circle, bg=white, nobg=1, flip=h, rot=90, q=80, custom pack/author
+	imgParsed := ParseImageStickerCommand(`.s fit=circle bg=white nobg=1 flip=h rot=90 q=80 pack="Meme Indo" author=Budi`)
+	if !imgParsed.Valid {
+		t.Fatalf("ParseImageStickerCommand failed: %+v", imgParsed)
+	}
+	circleBytes, err := proc.ConvertImageToStickerWithOptions(ctx, pngBuf.Bytes(), imgParsed.Options)
+	if err != nil {
+		t.Fatalf("ConvertImageToStickerWithOptions failed: %v", err)
+	}
+	circleInfo, err := InspectWebP(circleBytes)
+	if err != nil || circleInfo.Width != 512 || circleInfo.Height != 512 || circleInfo.Metadata == nil {
+		t.Fatalf("unexpected circle WebP info: %+v err=%v", circleInfo, err)
+	}
+	if circleInfo.Metadata.PackName != "Meme Indo" || circleInfo.Metadata.PackPublisher != "Budi" {
+		t.Fatalf("expected custom pack/author metadata, got %+v", circleInfo.Metadata)
+	}
+
+	// 8. Test .sv full argument pipeline: start=0.5 dur=1.2 fps=10 fit=full speed=1.5 q=35 under 500 KB
+	vidParsed := ParseVStickerCommand(`.sv start=0.5 dur=1.2 fps=10 fit=full speed=1.5 q=35`)
+	if !vidParsed.Valid {
+		t.Fatalf("ParseVStickerCommand failed: %+v", vidParsed)
+	}
+	advAnimOut := filepath.Join(tmpDir, "anim_args.webp")
+	if err := proc.ConvertToVideoStickerWithOptions(ctx, sampleMP4, advAnimOut, vidParsed.Options); err != nil {
+		t.Fatalf("ConvertToVideoStickerWithOptions failed: %v", err)
+	}
+	advStat, err := os.Stat(advAnimOut)
+	if err != nil || advStat.Size() == 0 || advStat.Size() > config.DefaultMaxAnimatedStickerBytes {
+		t.Fatalf("expected animated sticker in (0, %d] bytes, got size=%d err=%v", config.DefaultMaxAnimatedStickerBytes, advStat.Size(), err)
 	}
 }

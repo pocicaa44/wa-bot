@@ -24,10 +24,11 @@ func TestParseSoundStickerCommand(t *testing.T) {
 		dur     float64
 		warning bool
 	}{
-		{".sa", true, 10, false},
+		{".sa", true, 5, false},
 		{".sa 4", true, 4, false},
 		{".SA 2.5", true, 2.5, false},
-		{".sa 15", true, 10, true},
+		{".sa 15", true, 15, false},
+		{".sa dur=120 kb=16 vol=2 speed=1.25 fx=bass", true, 120, false},
 		{".sa 0.5", false, 0, false},
 		{".sa abc", false, 0, false},
 		{".sv 5", false, 0, false},
@@ -257,7 +258,48 @@ func TestSoundStickerMediaPipelineWithRealFFmpeg(t *testing.T) {
 		t.Fatalf("ffprobe on 2-frame animated webp failed: err=%v out=%q", err, string(out))
 	}
 
-	// 4. Corrupted audio -> returns UserError
+	// 4. Test .sa options: start=, dur > 10s (12s), vol=, kb=, speed=, all fx presets, custom pack/author
+	longWav := filepath.Join(tmpDir, "long_clip.wav")
+	cmdLongWav := exec.CommandContext(ctx, ffmpegPath,
+		"-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=16:sample_rate=44100",
+		"-ac", "1", longWav,
+	)
+	if out, err := cmdLongWav.CombinedOutput(); err != nil {
+		t.Fatalf("generate long wav failed: %v\n%s", err, string(out))
+	}
+
+	parsedLong := ParseSoundStickerCommand(`.sa start=1 dur=12 vol=2 kb=16 speed=1.25 fx=bass pack="Sound Pack" author=Budi`)
+	if !parsedLong.Valid {
+		t.Fatalf("ParseSoundStickerCommand failed: %+v", parsedLong)
+	}
+	longAssets, err := proc.ProcessPhotoAudioToSoundStickerWithOptions(ctx, photoPath, longWav, parsedLong.Options)
+	if err != nil {
+		t.Fatalf("ProcessPhotoAudioToSoundStickerWithOptions (12s) failed: %v", err)
+	}
+	if err := ValidateSoundStickerAssets(longAssets, cfg.MaxSoundStickerWebPBytes, cfg.MaxSoundStickerAudioSize); err != nil {
+		t.Fatalf("long sound sticker validation failed: %v", err)
+	}
+	if longAssets.AudioSeconds < 11 {
+		t.Fatalf("expected long sound sticker duration >= 11s (supporting >10s), got %ds", longAssets.AudioSeconds)
+	}
+	if longAssets.Metadata.PackName != "Sound Pack" || longAssets.Metadata.PackPublisher != "Budi" {
+		t.Fatalf("expected custom sound sticker pack/author metadata, got %+v", longAssets.Metadata)
+	}
+
+	for _, fxName := range []string{"echo", "chipmunk", "robot"} {
+		fxOpts := DefaultSoundStickerOptions()
+		fxOpts.Duration = 1.5
+		fxOpts.FX = fxName
+		fxAssets, err := proc.ProcessPhotoAudioToSoundStickerWithOptions(ctx, photoPath, wavPath, fxOpts)
+		if err != nil {
+			t.Fatalf("sound sticker fx=%s failed: %v", fxName, err)
+		}
+		if err := ValidateSoundStickerAssets(fxAssets, cfg.MaxSoundStickerWebPBytes, cfg.MaxSoundStickerAudioSize); err != nil {
+			t.Fatalf("sound sticker fx=%s validation failed: %v", fxName, err)
+		}
+	}
+
+	// 5. Corrupted audio -> returns UserError
 	badAudio := filepath.Join(tmpDir, "corrupt.ogg")
 	if err := os.WriteFile(badAudio, []byte("not-valid-audio-bytes"), 0o600); err != nil {
 		t.Fatal(err)
@@ -266,7 +308,7 @@ func TestSoundStickerMediaPipelineWithRealFFmpeg(t *testing.T) {
 		t.Fatal("expected error for corrupted audio")
 	}
 
-	// 5. Verify temporary files created during processing were cleaned up (only our test fixture files remain)
+	// 6. Verify temporary files created during processing were cleaned up (only our test fixture files remain)
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		t.Fatal(err)

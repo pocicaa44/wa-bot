@@ -115,29 +115,32 @@ type mockConverter struct {
 	dir           string
 	videoSoundErr error
 	photoSoundErr error
+	lastImgOpts   media.ImageStickerOptions
+	lastVidOpts   media.VideoStickerOptions
+	lastSoundOpts media.SoundStickerOptions
 }
 
 func (c *mockConverter) TempFilePath(prefix, ext string) string {
 	return filepath.Join(c.dir, prefix+ext)
 }
 
-func (c *mockConverter) ConvertImageToSticker(ctx context.Context, imgBytes []byte) ([]byte, error) {
+func (c *mockConverter) ConvertImageFileToStickerWithOptions(ctx context.Context, inputPath string, opts media.ImageStickerOptions) ([]byte, error) {
+	c.lastImgOpts = opts
 	return []byte("webp-static"), nil
 }
 
-func (c *mockConverter) ConvertImageFileToSticker(ctx context.Context, inputPath string) ([]byte, error) {
-	return []byte("webp-static"), nil
-}
-
-func (c *mockConverter) ConvertToVideoSticker(ctx context.Context, inputPath, outputPath string, duration float64) error {
+func (c *mockConverter) ConvertToVideoStickerWithOptions(ctx context.Context, inputPath, outputPath string, opts media.VideoStickerOptions) error {
+	c.lastVidOpts = opts
 	return os.WriteFile(outputPath, []byte("webp-anim"), 0o600)
 }
 
-func (c *mockConverter) ConvertToStaticSticker(ctx context.Context, inputPath, outputPath string) error {
+func (c *mockConverter) ConvertToStaticStickerWithOptions(ctx context.Context, inputPath, outputPath string, opts media.ImageStickerOptions) error {
+	c.lastImgOpts = opts
 	return os.WriteFile(outputPath, []byte("webp-vid-static"), 0o600)
 }
 
-func (c *mockConverter) ProcessVideoToSoundSticker(ctx context.Context, videoPath string, maxDuration float64) (*media.SoundStickerAssets, error) {
+func (c *mockConverter) ProcessVideoToSoundStickerWithOptions(ctx context.Context, videoPath string, opts media.SoundStickerOptions) (*media.SoundStickerAssets, error) {
+	c.lastSoundOpts = opts
 	if c.videoSoundErr != nil {
 		return nil, c.videoSoundErr
 	}
@@ -152,7 +155,8 @@ func (c *mockConverter) ProcessVideoToSoundSticker(ctx context.Context, videoPat
 	}, nil
 }
 
-func (c *mockConverter) ProcessPhotoAudioToSoundSticker(ctx context.Context, imagePath, audioPath string, maxDuration float64) (*media.SoundStickerAssets, error) {
+func (c *mockConverter) ProcessPhotoAudioToSoundStickerWithOptions(ctx context.Context, imagePath, audioPath string, opts media.SoundStickerOptions) (*media.SoundStickerAssets, error) {
+	c.lastSoundOpts = opts
 	if c.photoSoundErr != nil {
 		return nil, c.photoSoundErr
 	}
@@ -244,15 +248,15 @@ func TestHandlerCommandsAndFiltering(t *testing.T) {
 		t.Fatalf("unexpected static image sticker record: %+v", mm.stickers)
 	}
 
-	// .sv 15 on video -> warning + animated quoted sticker
+	// .sv 20 on video -> warning (>15s) + animated quoted sticker
 	beforeTexts := len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("M6", &waE2E.Message{
-		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv 15")},
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv 20")},
 	}))
 	if len(mm.stickers) != 2 || !mm.stickers[1].animated || !mm.stickers[1].quoted {
 		t.Fatalf("unexpected animated sticker record: %+v", mm.stickers)
 	}
-	if len(mm.texts) != beforeTexts+1 || mm.texts[beforeTexts].text != "Durasi maksimal 10 detik. Menggunakan 10 detik pertama." {
+	if len(mm.texts) != beforeTexts+1 || mm.texts[beforeTexts].text != "Durasi maksimal 15 detik. Menggunakan 15 detik pertama." {
 		t.Fatalf("expected duration warning, got %+v", mm.texts[beforeTexts:])
 	}
 
@@ -289,6 +293,31 @@ func TestHandlerCommandsAndFiltering(t *testing.T) {
 	}))
 	if mm.texts[beforeTexts].text != FallbackMessage {
 		t.Fatalf("expected fallback for legacy /sticker, got %q", mm.texts[beforeTexts].text)
+	}
+
+	// .s with full arguments forwards parsed options intact (including quoted pack/author)
+	h.HandleMessage(ctx, makeDMMessage("M10", &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(`.s fit=circle bg=#112233 nobg=1 flip=h rot=90 q=80 pack="Meme Indo" author=Budi`)},
+	}))
+	if mc.lastImgOpts.Fit != "circle" || mc.lastImgOpts.BG != "0x112233" || !mc.lastImgOpts.NoBG || mc.lastImgOpts.Flip != "h" || mc.lastImgOpts.Rot != 90 || mc.lastImgOpts.Quality != 80 || mc.lastImgOpts.Pack != "Meme Indo" || mc.lastImgOpts.Author != "Budi" {
+		t.Fatalf("unexpected forwarded .s options: %+v", mc.lastImgOpts)
+	}
+
+	// .sv with full arguments forwards parsed options intact
+	h.HandleMessage(ctx, makeDMMessage("M11", &waE2E.Message{
+		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(`.sv start=01:15 dur=7 fps=10 fit=full speed=1.5 q=35 pack="Clip Pack" author=Dewa`)},
+	}))
+	if mc.lastVidOpts.Start != 75 || mc.lastVidOpts.Duration != 7 || mc.lastVidOpts.FPS != 10 || mc.lastVidOpts.Fit != "full" || mc.lastVidOpts.Speed != 1.5 || mc.lastVidOpts.Quality != 35 || mc.lastVidOpts.Pack != "Clip Pack" || mc.lastVidOpts.Author != "Dewa" {
+		t.Fatalf("unexpected forwarded .sv options: %+v", mc.lastVidOpts)
+	}
+
+	// Invalid argument on .s returns descriptive error
+	beforeTexts = len(mm.texts)
+	h.HandleMessage(ctx, makeDMMessage("M12", &waE2E.Message{
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(`.s rot=45`)},
+	}))
+	if len(mm.texts) != beforeTexts+1 || mm.texts[beforeTexts].text == "" {
+		t.Fatalf("expected error reply for invalid .s rot=45, got %+v", mm.texts[beforeTexts:])
 	}
 }
 

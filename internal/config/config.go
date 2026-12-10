@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	DefaultStickerQuality             = 80
+	DefaultStickerQuality             = 90
 	DefaultStickerSize                = 512
 	DefaultMaxMediaSizeMB             = 20
 	DefaultMaxMediaBytes              = DefaultMaxMediaSizeMB * 1024 * 1024
@@ -18,6 +18,7 @@ const (
 	DefaultMaxVideoBytes              = DefaultMaxMediaBytes
 	DefaultMaxAudioInputBytes         = DefaultMaxMediaBytes
 	DefaultMaxStickerSize             = 1024 * 1024
+	DefaultMaxAnimatedStickerBytes    = 500_000
 	DefaultMaxSoundWebPBytes          = 500_000
 	DefaultMaxSoundAudioBytes         = 950_000
 	DefaultPendingMediaTTL            = 2 * time.Minute
@@ -63,6 +64,7 @@ type Config struct {
 	MaxVideoBytes            int64
 	MaxAudioInputBytes       int64
 	MaxStickerBytes          int64
+	MaxAnimatedStickerBytes  int64
 	MaxSoundStickerWebPBytes int64
 	MaxSoundStickerAudioSize int64
 	PendingMediaTTL          time.Duration
@@ -77,6 +79,8 @@ type Config struct {
 	CleanupInterval          time.Duration
 	FFmpegPath               string
 	FFprobePath              string
+	RembgAPIURL              string
+	RembgPath                string
 	WALogLevel               string
 }
 
@@ -124,8 +128,10 @@ func Load(rootDir string) Config {
 	}
 
 	stickerFit := strings.ToLower(strings.TrimSpace(os.Getenv("STICKER_FIT")))
-	if stickerFit != "contain" {
-		stickerFit = "fill"
+	switch stickerFit {
+	case "crop", "full", "contain", "circle", "fill":
+	default:
+		stickerFit = "crop"
 	}
 
 	mediaWorkers := envPositiveInt("MEDIA_WORKERS", 0)
@@ -165,6 +171,7 @@ func Load(rootDir string) Config {
 		MaxVideoBytes:            maxMediaBytes,
 		MaxAudioInputBytes:       maxMediaBytes,
 		MaxStickerBytes:          DefaultMaxStickerSize,
+		MaxAnimatedStickerBytes:  DefaultMaxAnimatedStickerBytes,
 		MaxSoundStickerWebPBytes: DefaultMaxSoundWebPBytes,
 		MaxSoundStickerAudioSize: DefaultMaxSoundAudioBytes,
 		PendingMediaTTL:          DefaultPendingMediaTTL,
@@ -179,6 +186,8 @@ func Load(rootDir string) Config {
 		CleanupInterval:          time.Duration(envPositiveFloat("CLEANUP_INTERVAL_MINUTES", 30) * float64(time.Minute)),
 		FFmpegPath:               ffmpegPath,
 		FFprobePath:              ffprobePath,
+		RembgAPIURL:              strings.TrimSpace(os.Getenv("REMBG_API_URL")),
+		RembgPath:                strings.TrimSpace(os.Getenv("REMBG_PATH")),
 		WALogLevel:               strings.ToUpper(strings.TrimSpace(os.Getenv("WA_LOG_LEVEL"))),
 	}
 }

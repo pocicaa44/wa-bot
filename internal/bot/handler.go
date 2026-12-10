@@ -25,14 +25,18 @@ const HelpMessage = "*WHATSAPP STICKER BOT*\n" +
 	"─────────────────────\n" +
 	"Ubah gambar, video, dan audio menjadi stiker WhatsApp secara otomatis.\n\n" +
 	"*PERINTAH UTAMA*\n" +
-	"• *.s*\n" +
-	"  Kirim atau balas gambar untuk stiker statis, atau balas video untuk stiker dari frame pertama.\n\n" +
-	"• *.sv* `[detik]`\n" +
-	"  Kirim atau balas video/GIF untuk stiker bergerak.\n" +
-	"  _Durasi stiker: 1-10 detik (default 10 detik)._\n\n" +
-	"• *.sa* `[detik]`\n" +
-	"  Kirim/balas video bersuara, atau pasangkan foto + audio/voice note untuk Sound Sticker.\n" +
-	"  _Durasi: 1-10 detik (default 10 detik). Video tanpa audio otomatis menjadi stiker bergerak._\n\n" +
+	"• *.s* `[argumen]`\n" +
+	"  Stiker statis dari gambar atau frame pertama video.\n" +
+	"  _Argumen:_ `fit=crop|full|circle`, `bg=none|white|black|#hex`, `nobg=1`, `flip=h|v`, `rot=90|180|270`, `q=1-100` (default: fit=crop q=90).\n\n" +
+	"• *.sv* `[argumen]`\n" +
+	"  Stiker bergerak dari video/GIF (maks 500 KB).\n" +
+	"  _Argumen:_ `start=detik|mm:ss`, `dur=1-15` (default 5), `fps=5-24` (default 15), `fit=crop|full`, `speed=0.5-3`, `q=1-100` (default 50).\n\n" +
+	"• *.sa* `[argumen]`\n" +
+	"  Sound Sticker dari video bersuara atau foto + audio/voice note (< 1 MB).\n" +
+	"  _Argumen:_ `start=detik|mm:ss`, `dur=1-120+` (default 5), `vol=0.5-5`, `kb=8-64` (default 24), `speed=0.5-2`, `fx=bass|echo|chipmunk|robot`.\n\n" +
+	"*ARGUMEN UNIVERSAL (.s, .sv, .sa)*\n" +
+	"• `pack=\"Nama Pack\"` — Kustomisasi nama paket stiker.\n" +
+	"• `author=\"Nama Pembuat\"` — Kustomisasi nama pembuat.\n\n" +
 	"*UTILITAS*\n" +
 	"• */cancel* — Batalkan pasangan foto/audio yang sedang menunggu.\n" +
 	"• */help* — Tampilkan menu bantuan ini.\n" +
@@ -57,12 +61,11 @@ type Messenger interface {
 
 type MediaConverter interface {
 	TempFilePath(prefix, ext string) string
-	ConvertImageToSticker(ctx context.Context, imgBytes []byte) ([]byte, error)
-	ConvertImageFileToSticker(ctx context.Context, inputPath string) ([]byte, error)
-	ConvertToVideoSticker(ctx context.Context, inputPath, outputPath string, duration float64) error
-	ConvertToStaticSticker(ctx context.Context, inputPath, outputPath string) error
-	ProcessVideoToSoundSticker(ctx context.Context, videoPath string, maxDuration float64) (*media.SoundStickerAssets, error)
-	ProcessPhotoAudioToSoundSticker(ctx context.Context, imagePath, audioPath string, maxDuration float64) (*media.SoundStickerAssets, error)
+	ConvertImageFileToStickerWithOptions(ctx context.Context, inputPath string, opts media.ImageStickerOptions) ([]byte, error)
+	ConvertToVideoStickerWithOptions(ctx context.Context, inputPath, outputPath string, opts media.VideoStickerOptions) error
+	ConvertToStaticStickerWithOptions(ctx context.Context, inputPath, outputPath string, opts media.ImageStickerOptions) error
+	ProcessVideoToSoundStickerWithOptions(ctx context.Context, videoPath string, opts media.SoundStickerOptions) (*media.SoundStickerAssets, error)
+	ProcessPhotoAudioToSoundStickerWithOptions(ctx context.Context, imagePath, audioPath string, opts media.SoundStickerOptions) (*media.SoundStickerAssets, error)
 }
 
 type Handler struct {
@@ -162,7 +165,7 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 
 	isSoundSticker := firstToken == ".sa"
 	isVSticker := firstToken == ".sv"
-	isSticker := text == ".s"
+	isSticker := firstToken == ".s"
 	isCancel := text == "/cancel"
 	isHelp := text == "/help"
 	isStatus := text == "/status"
@@ -186,9 +189,9 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 	case isSoundSticker:
 		h.handleSoundStickerCommand(ctx, evt, rawText, content, quoted)
 	case isPendingAudioFollowUp:
-		h.completePendingPhotoWithAudio(ctx, evt, content.GetAudioMessage())
+		h.completePendingPhotoWithAudio(ctx, evt, content.GetAudioMessage(), media.DefaultSoundStickerOptions(), nil)
 	case isPendingPhotoFollowUp:
-		h.completePendingAudioWithPhoto(ctx, evt, content.GetImageMessage())
+		h.completePendingAudioWithPhoto(ctx, evt, content.GetImageMessage(), media.DefaultSoundStickerOptions(), nil)
 	case isCancel:
 		if h.pending.Cancel(jidStr, senderStr) {
 			h.sendTrackedText(ctx, chat, "Pembuatan Sound Sticker dibatalkan.", evt)
@@ -198,7 +201,7 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 	case isVSticker:
 		h.handleVStickerCommand(ctx, evt, rawText, content, quoted)
 	case isSticker:
-		h.handleStickerCommand(ctx, evt, content, quoted)
+		h.handleStickerCommand(ctx, evt, rawText, content, quoted)
 	case isHelp:
 		h.sendTrackedText(ctx, chat, HelpMessage, evt)
 	case isStatus:
@@ -252,6 +255,18 @@ func (h *Handler) sendTrackedSoundSticker(ctx context.Context, chat types.JID, a
 	return ref, nil
 }
 
+func (h *Handler) resolvePackMeta(pack, author string) (string, string) {
+	packName := strings.TrimSpace(pack)
+	if packName == "" {
+		packName = h.cfg.PackName
+	}
+	packPub := strings.TrimSpace(author)
+	if packPub == "" {
+		packPub = h.cfg.PackPublisher
+	}
+	return packName, packPub
+}
+
 func (h *Handler) handleSoundStickerCommand(ctx context.Context, evt *events.Message, rawText string, content, quoted *waE2E.Message) {
 	chat := evt.Info.Chat
 	jidStr := chat.String()
@@ -263,9 +278,9 @@ func (h *Handler) handleSoundStickerCommand(ctx context.Context, evt *events.Mes
 		return
 	}
 
-	// Direct 1-step pairing: photo caption /ssticker replying to an audio message.
+	// Direct 1-step pairing: photo caption .sa replying to an audio message.
 	if content.GetImageMessage() != nil && quoted.GetAudioMessage() != nil {
-		h.processDirectPhotoAudioSoundSticker(ctx, evt, content.GetImageMessage(), quoted.GetAudioMessage(), parsed.Duration, parsed.Warning)
+		h.processDirectPhotoAudioSoundSticker(ctx, evt, content.GetImageMessage(), quoted.GetAudioMessage(), parsed.Options, parsed.Warning)
 		return
 	}
 
@@ -275,7 +290,7 @@ func (h *Handler) handleSoundStickerCommand(ctx context.Context, evt *events.Mes
 		targetVideo = content.GetVideoMessage()
 	}
 	if targetVideo != nil {
-		h.processVideoSoundSticker(ctx, evt, targetVideo, parsed.Duration, parsed.Warning)
+		h.processVideoSoundSticker(ctx, evt, targetVideo, parsed.Options, parsed.Warning)
 		return
 	}
 
@@ -286,10 +301,10 @@ func (h *Handler) handleSoundStickerCommand(ctx context.Context, evt *events.Mes
 	}
 	if targetImg != nil {
 		if h.pending.PeekKind(jidStr, senderStr) == pendingKindAudio {
-			h.completePendingAudioWithPhoto(ctx, evt, targetImg)
+			h.completePendingAudioWithPhoto(ctx, evt, targetImg, parsed.Options, parsed.Explicit)
 			return
 		}
-		h.savePendingPhoto(ctx, evt, targetImg, parsed.Duration, parsed.Warning)
+		h.savePendingPhoto(ctx, evt, targetImg, parsed.Options, parsed.Warning)
 		return
 	}
 
@@ -300,17 +315,17 @@ func (h *Handler) handleSoundStickerCommand(ctx context.Context, evt *events.Mes
 	}
 	if targetAud != nil {
 		if h.pending.PeekKind(jidStr, senderStr) == pendingKindPhoto {
-			h.completePendingPhotoWithAudio(ctx, evt, targetAud)
+			h.completePendingPhotoWithAudio(ctx, evt, targetAud, parsed.Options, parsed.Explicit)
 			return
 		}
-		h.savePendingAudio(ctx, evt, targetAud, parsed.Duration, parsed.Warning)
+		h.savePendingAudio(ctx, evt, targetAud, parsed.Options, parsed.Warning)
 		return
 	}
 
 	h.sendTrackedText(ctx, chat, "Kirim atau balas video, gambar, atau audio dengan perintah .sa.", evt)
 }
 
-func (h *Handler) processVideoSoundSticker(ctx context.Context, evt *events.Message, videoMsg *waE2E.VideoMessage, duration float64, warning string) {
+func (h *Handler) processVideoSoundSticker(ctx context.Context, evt *events.Message, videoMsg *waE2E.VideoMessage, opts media.SoundStickerOptions, warning string) {
 	chat := evt.Info.Chat
 	jidStr := chat.String()
 
@@ -342,10 +357,22 @@ func (h *Handler) processVideoSoundSticker(ctx context.Context, evt *events.Mess
 		return
 	}
 
-	assets, err := h.media.ProcessVideoToSoundSticker(ctx, inputPath, duration)
+	assets, err := h.media.ProcessVideoToSoundStickerWithOptions(ctx, inputPath, opts)
 	if errors.Is(err, media.ErrNoAudioTrack) {
 		// Scenario C: video has no audio track -> preserve standard animated sticker behavior.
-		if convErr := h.media.ConvertToVideoSticker(ctx, inputPath, fallbackOutPath, duration); convErr != nil {
+		vidOpts := media.DefaultVideoStickerOptions()
+		vidOpts.Start = opts.Start
+		vidOpts.Duration = opts.Duration
+		if vidOpts.Duration > 15 {
+			vidOpts.Duration = 15
+		}
+		if opts.Speed >= 0.5 && opts.Speed <= 3.0 {
+			vidOpts.Speed = opts.Speed
+		}
+		vidOpts.Pack = opts.Pack
+		vidOpts.Author = opts.Author
+
+		if convErr := h.media.ConvertToVideoStickerWithOptions(ctx, inputPath, fallbackOutPath, vidOpts); convErr != nil {
 			h.replyVideoError(ctx, evt, true, convErr)
 			return
 		}
@@ -354,7 +381,8 @@ func (h *Handler) processVideoSoundSticker(ctx context.Context, evt *events.Mess
 			h.replyVideoError(ctx, evt, true, readErr)
 			return
 		}
-		stickerBytes := media.AddStickerMetadata(rawWebP, h.cfg.PackName, h.cfg.PackPublisher)
+		packName, packPub := h.resolvePackMeta(opts.Pack, opts.Author)
+		stickerBytes := media.AddStickerMetadata(rawWebP, packName, packPub)
 		if _, sendErr := h.sendTrackedSticker(ctx, chat, stickerBytes, true, evt); sendErr != nil {
 			h.replyVideoError(ctx, evt, true, sendErr)
 		}
@@ -370,7 +398,7 @@ func (h *Handler) processVideoSoundSticker(ctx context.Context, evt *events.Mess
 	}
 }
 
-func (h *Handler) savePendingPhoto(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, duration float64, warning string) {
+func (h *Handler) savePendingPhoto(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, opts media.SoundStickerOptions, warning string) {
 	chat := evt.Info.Chat
 	jidStr := chat.String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
@@ -390,12 +418,12 @@ func (h *Handler) savePendingPhoto(ctx context.Context, evt *events.Message, img
 		Kind:      pendingKindPhoto,
 		TempPath:  photoPath,
 		MessageID: evt.Info.ID,
-		Duration:  duration,
+		Options:   opts,
 	})
 	h.sendTrackedText(ctx, chat, "Foto diterima. Kirim atau balas pesan audio/voice note dalam 2 menit untuk membuat Sound Sticker (atau kirim /cancel untuk batal).", evt)
 }
 
-func (h *Handler) savePendingAudio(ctx context.Context, evt *events.Message, audMsg *waE2E.AudioMessage, duration float64, warning string) {
+func (h *Handler) savePendingAudio(ctx context.Context, evt *events.Message, audMsg *waE2E.AudioMessage, opts media.SoundStickerOptions, warning string) {
 	chat := evt.Info.Chat
 	jidStr := chat.String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
@@ -420,12 +448,12 @@ func (h *Handler) savePendingAudio(ctx context.Context, evt *events.Message, aud
 		Kind:      pendingKindAudio,
 		TempPath:  audioPath,
 		MessageID: evt.Info.ID,
-		Duration:  duration,
+		Options:   opts,
 	})
 	h.sendTrackedText(ctx, chat, "Audio diterima. Kirim atau balas gambar dalam 2 menit untuk membuat Sound Sticker (atau kirim /cancel untuk batal).", evt)
 }
 
-func (h *Handler) completePendingPhotoWithAudio(ctx context.Context, evt *events.Message, audMsg *waE2E.AudioMessage) {
+func (h *Handler) completePendingPhotoWithAudio(ctx context.Context, evt *events.Message, audMsg *waE2E.AudioMessage, overrideOpts media.SoundStickerOptions, explicit map[string]bool) {
 	chat := evt.Info.Chat
 	jidStr := chat.String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
@@ -459,10 +487,11 @@ func (h *Handler) completePendingPhotoWithAudio(ctx context.Context, evt *events
 		return
 	}
 
-	h.finishPhotoAudioSoundSticker(ctx, evt, pendingPhoto.TempPath, audioPath, pendingPhoto.Duration)
+	mergedOpts := media.MergeSoundStickerOptions(pendingPhoto.Options, overrideOpts, explicit)
+	h.finishPhotoAudioSoundSticker(ctx, evt, pendingPhoto.TempPath, audioPath, mergedOpts)
 }
 
-func (h *Handler) completePendingAudioWithPhoto(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage) {
+func (h *Handler) completePendingAudioWithPhoto(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, overrideOpts media.SoundStickerOptions, explicit map[string]bool) {
 	chat := evt.Info.Chat
 	jidStr := chat.String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
@@ -491,10 +520,11 @@ func (h *Handler) completePendingAudioWithPhoto(ctx context.Context, evt *events
 		return
 	}
 
-	h.finishPhotoAudioSoundSticker(ctx, evt, photoPath, pendingAudio.TempPath, pendingAudio.Duration)
+	mergedOpts := media.MergeSoundStickerOptions(pendingAudio.Options, overrideOpts, explicit)
+	h.finishPhotoAudioSoundSticker(ctx, evt, photoPath, pendingAudio.TempPath, mergedOpts)
 }
 
-func (h *Handler) processDirectPhotoAudioSoundSticker(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, audMsg *waE2E.AudioMessage, duration float64, warning string) {
+func (h *Handler) processDirectPhotoAudioSoundSticker(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, audMsg *waE2E.AudioMessage, opts media.SoundStickerOptions, warning string) {
 	chat := evt.Info.Chat
 	jidStr := chat.String()
 
@@ -530,11 +560,11 @@ func (h *Handler) processDirectPhotoAudioSoundSticker(ctx context.Context, evt *
 		return
 	}
 
-	h.finishPhotoAudioSoundSticker(ctx, evt, photoPath, audioPath, duration)
+	h.finishPhotoAudioSoundSticker(ctx, evt, photoPath, audioPath, opts)
 }
 
-func (h *Handler) finishPhotoAudioSoundSticker(ctx context.Context, evt *events.Message, photoPath, audioPath string, duration float64) {
-	assets, err := h.media.ProcessPhotoAudioToSoundSticker(ctx, photoPath, audioPath, duration)
+func (h *Handler) finishPhotoAudioSoundSticker(ctx context.Context, evt *events.Message, photoPath, audioPath string, opts media.SoundStickerOptions) {
+	assets, err := h.media.ProcessPhotoAudioToSoundStickerWithOptions(ctx, photoPath, audioPath, opts)
 	if err != nil {
 		h.replySoundStickerError(ctx, evt, err)
 		return
@@ -567,16 +597,22 @@ func (h *Handler) handleVStickerCommand(ctx context.Context, evt *events.Message
 	if mediaScope == nil && (content.GetVideoMessage() != nil || content.GetImageMessage() != nil) {
 		mediaScope = content
 	}
-	h.processVideoTask(ctx, evt, mediaScope, true, parsed.Duration, parsed.Warning)
+	h.processVideoTask(ctx, evt, mediaScope, true, parsed.Options, media.DefaultImageStickerOptions(), parsed.Warning)
 }
 
-func (h *Handler) handleStickerCommand(ctx context.Context, evt *events.Message, content, quoted *waE2E.Message) {
+func (h *Handler) handleStickerCommand(ctx context.Context, evt *events.Message, rawText string, content, quoted *waE2E.Message) {
+	parsed := media.ParseImageStickerCommand(rawText)
+	if !parsed.Valid {
+		h.sendTrackedText(ctx, evt.Info.Chat, parsed.Error, evt)
+		return
+	}
+
 	if quoted.GetVideoMessage() != nil || content.GetVideoMessage() != nil {
 		mediaScope := quoted
 		if mediaScope == nil && content.GetVideoMessage() != nil {
 			mediaScope = content
 		}
-		h.processVideoTask(ctx, evt, mediaScope, false, 10, "")
+		h.processVideoTask(ctx, evt, mediaScope, false, media.DefaultVideoStickerOptions(), parsed.Options, "")
 		return
 	}
 
@@ -585,14 +621,14 @@ func (h *Handler) handleStickerCommand(ctx context.Context, evt *events.Message,
 		targetImg = quoted.GetImageMessage()
 	}
 	if targetImg != nil {
-		h.handleImageSticker(ctx, evt, targetImg)
+		h.handleImageSticker(ctx, evt, targetImg, parsed.Options)
 		return
 	}
 
 	h.sendTrackedText(ctx, evt.Info.Chat, "Balas sebuah video atau gambar dengan perintah ini.", evt)
 }
 
-func (h *Handler) handleImageSticker(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage) {
+func (h *Handler) handleImageSticker(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, opts media.ImageStickerOptions) {
 	chat := evt.Info.Chat
 	imgPath := h.media.TempFilePath("img_in", ".img")
 	defer media.SafeRemove(imgPath)
@@ -609,7 +645,7 @@ func (h *Handler) handleImageSticker(ctx context.Context, evt *events.Message, i
 		h.sendTrackedText(ctx, chat, reply, evt)
 		return
 	}
-	stickerBytes, err := h.media.ConvertImageFileToSticker(ctx, imgPath)
+	stickerBytes, err := h.media.ConvertImageFileToStickerWithOptions(ctx, imgPath, opts)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, media.ErrMediaPoolClosed) {
 			return
@@ -635,7 +671,15 @@ func (h *Handler) validateReportedDuration(reportedSec uint32) error {
 	return nil
 }
 
-func (h *Handler) processVideoTask(ctx context.Context, evt *events.Message, mediaScope *waE2E.Message, isAnimated bool, duration float64, warning string) {
+func (h *Handler) processVideoTask(
+	ctx context.Context,
+	evt *events.Message,
+	mediaScope *waE2E.Message,
+	isAnimated bool,
+	vidOpts media.VideoStickerOptions,
+	imgOpts media.ImageStickerOptions,
+	warning string,
+) {
 	chat := evt.Info.Chat
 	jidStr := chat.String()
 
@@ -689,10 +733,13 @@ func (h *Handler) processVideoTask(ctx context.Context, evt *events.Message, med
 	}
 
 	var convErr error
+	var packName, packPub string
 	if isAnimated {
-		convErr = h.media.ConvertToVideoSticker(ctx, inputPath, outputPath, duration)
+		convErr = h.media.ConvertToVideoStickerWithOptions(ctx, inputPath, outputPath, vidOpts)
+		packName, packPub = h.resolvePackMeta(vidOpts.Pack, vidOpts.Author)
 	} else {
-		convErr = h.media.ConvertToStaticSticker(ctx, inputPath, outputPath)
+		convErr = h.media.ConvertToStaticStickerWithOptions(ctx, inputPath, outputPath, imgOpts)
+		packName, packPub = h.resolvePackMeta(imgOpts.Pack, imgOpts.Author)
 	}
 	if convErr != nil {
 		h.replyVideoError(ctx, evt, isAnimated, convErr)
@@ -705,7 +752,7 @@ func (h *Handler) processVideoTask(ctx context.Context, evt *events.Message, med
 		return
 	}
 
-	stickerBytes := media.AddStickerMetadata(rawWebP, h.cfg.PackName, h.cfg.PackPublisher)
+	stickerBytes := media.AddStickerMetadata(rawWebP, packName, packPub)
 	if _, err := h.sendTrackedSticker(ctx, chat, stickerBytes, isAnimated, evt); err != nil {
 		h.replyVideoError(ctx, evt, isAnimated, err)
 		return

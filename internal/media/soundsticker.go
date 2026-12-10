@@ -11,7 +11,6 @@ import (
 	"math"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,13 +21,12 @@ const (
 	SoundStickerAudioMimetype = "audio/ogg; codecs=opus"
 	DefaultSoundStickerEmoji  = "\U0001F50A"
 	SoundStickerWaveformBars  = 64
-	soundAudioTimeout         = 30 * time.Second
+	soundAudioTimeout         = 45 * time.Second
 	ffprobeTimeout            = 15 * time.Second
 )
 
 var (
-	ErrNoAudioTrack    = errors.New("media has no audio stream")
-	soundCmdArgPattern = regexp.MustCompile(`^\.sa(?:\s+(\d+(?:\.\d+)?))?$`)
+	ErrNoAudioTrack = errors.New("media has no audio stream")
 )
 
 type MediaProbeResult struct {
@@ -48,37 +46,6 @@ type SoundStickerAssets struct {
 	SoundSHA256      string
 	Emojis           []string
 	Metadata         StickerMetadata
-}
-
-func ParseSoundStickerCommand(body string) VStickerParseResult {
-	const formatErr = "Format salah. Gunakan: .sa atau .sa [detik]"
-	trimmed := strings.ToLower(strings.TrimSpace(body))
-	parts := strings.Fields(trimmed)
-	if len(parts) == 0 || parts[0] != ".sa" {
-		return VStickerParseResult{Valid: false, Error: formatErr}
-	}
-	if len(parts) == 1 {
-		return VStickerParseResult{Valid: true, Duration: 10}
-	}
-	if len(parts) > 2 || !soundCmdArgPattern.MatchString(trimmed) {
-		return VStickerParseResult{Valid: false, Error: formatErr}
-	}
-
-	duration, err := strconv.ParseFloat(parts[1], 64)
-	if err != nil || math.IsNaN(duration) || math.IsInf(duration, 0) {
-		return VStickerParseResult{Valid: false, Error: formatErr}
-	}
-	if duration < 1 {
-		return VStickerParseResult{Valid: false, Error: "Durasi minimal 1 detik."}
-	}
-	if duration > 10 {
-		return VStickerParseResult{
-			Valid:    true,
-			Duration: 10,
-			Warning:  "Durasi maksimal 10 detik. Menggunakan 10 detik pertama.",
-		}
-	}
-	return VStickerParseResult{Valid: true, Duration: duration}
 }
 
 func ValidateOggOpus(data []byte, maxBytes int64) error {
@@ -193,9 +160,31 @@ func (p *Processor) ProbeMedia(ctx context.Context, filePath string) (MediaProbe
 	return res, nil
 }
 
-func buildAudioFilter(targetDur float64, knownDuration bool) string {
+func buildAudioFilter(targetDur float64, knownDuration bool, opts SoundStickerOptions) string {
 	const fadeSec = 0.008
 	filters := []string{"aresample=48000:first_pts=0"}
+
+	switch opts.FX {
+	case "bass":
+		filters = append(filters, "bass=g=12:f=110:w=0.6")
+	case "echo":
+		filters = append(filters, "aecho=0.8:0.88:120:0.45")
+	case "chipmunk":
+		filters = append(filters, "asetrate=48000*1.45,atempo=0.6897,aresample=48000")
+	case "robot":
+		filters = append(filters, "afftfilt=real='hypot(re,im)*sin(0)':imag='hypot(re,im)*cos(0)'")
+	}
+
+	if opts.Speed > 0 && opts.Speed != 1.0 {
+		filters = append(filters, fmt.Sprintf("atempo=%.4f", opts.Speed))
+	}
+	if opts.Volume > 0 && opts.Volume != 1.0 {
+		filters = append(filters, fmt.Sprintf("volume=%.4f", opts.Volume))
+	}
+	if opts.Volume > 1.0 || opts.FX == "bass" {
+		filters = append(filters, "alimiter=limit=0.95")
+	}
+
 	if targetDur > fadeSec*3 {
 		filters = append(filters, fmt.Sprintf("afade=t=in:st=0:d=%.4f", fadeSec))
 		if knownDuration {
@@ -204,6 +193,25 @@ func buildAudioFilter(targetDur float64, knownDuration bool) string {
 		}
 	}
 	return strings.Join(filters, ",")
+}
+
+func normalizeSoundOptions(opts SoundStickerOptions) SoundStickerOptions {
+	if opts.Start < 0 {
+		opts.Start = 0
+	}
+	if opts.Duration <= 0 {
+		opts.Duration = 5
+	}
+	if opts.Volume <= 0 {
+		opts.Volume = 1
+	}
+	if opts.BitrateKbps < 8 || opts.BitrateKbps > 64 {
+		opts.BitrateKbps = 24
+	}
+	if opts.Speed <= 0 {
+		opts.Speed = 1
+	}
+	return opts
 }
 
 func findWAVDataRange(f *os.File) (int64, int64, error) {
@@ -353,12 +361,22 @@ func computeWaveformFromWAV(wavPath string, bars int) []byte {
 	return out
 }
 
-// ProcessVideoToSoundSticker decodes a video with audio in a single FFmpeg pass to generate
-// visual.webp and clean 48 kHz mono PCM audio, then encodes clean OGG/Opus + waveform,
+// ProcessVideoToSoundSticker converts a video with audio using default sound sticker options.
+func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath string, maxDuration float64) (*SoundStickerAssets, error) {
+	opts := DefaultSoundStickerOptions()
+	if maxDuration > 0 {
+		opts.Duration = maxDuration
+	}
+	return p.ProcessVideoToSoundStickerWithOptions(ctx, videoPath, opts)
+}
+
+// ProcessVideoToSoundStickerWithOptions decodes a video with audio in a single FFmpeg pass
+// to generate visual.webp and normalized 48 kHz mono PCM audio, then encodes OGG/Opus + waveform,
 // embeds sound-sha256 EXIF, and validates both attachments.
 // Returns ErrNoAudioTrack when the video has no audio stream so the caller can fall back to
 // a standard animated sticker.
-func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath string, maxDuration float64) (*SoundStickerAssets, error) {
+func (p *Processor) ProcessVideoToSoundStickerWithOptions(ctx context.Context, videoPath string, opts SoundStickerOptions) (*SoundStickerAssets, error) {
+	opts = normalizeSoundOptions(opts)
 	var assets *SoundStickerAssets
 	err := p.submitJob(ctx, "sound_sticker_video", fileSizeBytes(videoPath), func(runCtx context.Context) (int64, error) {
 		probe, err := p.ProbeMedia(runCtx, videoPath)
@@ -368,6 +386,9 @@ func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath st
 		if err := p.validateInputDuration(probe.DurationSec); err != nil {
 			return 0, err
 		}
+		if opts.Start > 0 && probe.DurationSec > 0 && opts.Start >= probe.DurationSec {
+			return 0, NewUserError("Titik start melebihi durasi video.")
+		}
 		if !probe.HasAudio {
 			return 0, ErrNoAudioTrack
 		}
@@ -375,15 +396,21 @@ func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath st
 			return 0, NewUserError("Video tidak memiliki stream visual yang valid.")
 		}
 
-		targetDur := maxDuration
-		if targetDur <= 0 || targetDur > 10 {
-			targetDur = 10
-		}
-		if probe.DurationSec > 0 && probe.DurationSec < targetDur {
-			targetDur = probe.DurationSec
+		targetDur := opts.Duration
+		if probe.DurationSec > 0 {
+			remaining := (probe.DurationSec - opts.Start) / opts.Speed
+			if remaining > 0 && remaining < targetDur {
+				targetDur = remaining
+			}
 		}
 		if targetDur < 0.2 {
 			targetDur = 0.2
+		}
+
+		// Keep animated visual loop <= 10s so long audio sound stickers (>10s) stay within 500 KB visual budget.
+		visDur := targetDur
+		if visDur > 10 {
+			visDur = 10
 		}
 
 		webpOut := p.TempFilePath("ss_vid_vis", ".webp")
@@ -391,21 +418,30 @@ func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath st
 		defer SafeRemove(webpOut)
 		defer SafeRemove(wavOut)
 
-		durStr := strconv.FormatFloat(targetDur, 'f', 3, 64)
+		audDurStr := strconv.FormatFloat(targetDur, 'f', 3, 64)
+		visDurStr := strconv.FormatFloat(visDur, 'f', 3, 64)
 		size := p.cfg.StickerSize
-		scaleFilter := fmt.Sprintf(
+		var vfParts []string
+		if opts.Speed != 1.0 {
+			vfParts = append(vfParts, fmt.Sprintf("setpts=PTS/%.4f", opts.Speed))
+		}
+		vfParts = append(vfParts, fmt.Sprintf(
 			"scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=15,format=rgba",
 			size, size, size, size,
-		)
-		audioFilter := buildAudioFilter(targetDur, probe.DurationSec > 0)
+		))
+		scaleFilter := strings.Join(vfParts, ",")
+		audioFilter := buildAudioFilter(targetDur, probe.DurationSec > 0, opts)
 
 		// Single decode pass producing animated WebP and normalized 48 kHz mono PCM WAV.
 		dualArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
+		if opts.Start > 0 {
+			dualArgs = append(dualArgs, "-ss", formatFFmpegSec(opts.Start))
+		}
 		dualArgs = append(dualArgs,
 			"-i", videoPath,
 			// Visual output
 			"-map", "0:v:0",
-			"-t", durStr,
+			"-t", visDurStr,
 			"-vf", scaleFilter,
 			"-c:v", "libwebp_anim",
 			"-lossless", "0",
@@ -417,7 +453,7 @@ func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath st
 			webpOut,
 			// Normalized PCM audio output (eliminates MP4 edit-list / negative start_pts quirks)
 			"-map", "0:a:0",
-			"-t", durStr,
+			"-t", audDurStr,
 			"-vn",
 			"-af", audioFilter,
 			"-ar", "48000",
@@ -433,7 +469,7 @@ func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath st
 		}
 
 		waveform := computeWaveformFromWAV(wavOut, SoundStickerWaveformBars)
-		audioBytes, actualAudDur, err := p.encodeWAVToOpus(runCtx, wavOut, targetDur)
+		audioBytes, actualAudDur, err := p.encodeWAVToOpus(runCtx, wavOut, targetDur, opts.BitrateKbps)
 		if err != nil {
 			return 0, err
 		}
@@ -441,7 +477,8 @@ func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath st
 		SafeRemove(wavOut)
 
 		emojis := []string{DefaultSoundStickerEmoji}
-		meta := BuildSoundStickerMetadata(p.cfg.PackName, p.cfg.PackPublisher, emojis, audioBytes)
+		packName, packPub := p.resolvePackMeta(opts.Pack, opts.Author)
+		meta := BuildSoundStickerMetadata(packName, packPub, emojis, audioBytes)
 
 		rawWebP, err := os.ReadFile(webpOut)
 		if err != nil {
@@ -449,7 +486,7 @@ func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath st
 		}
 		SafeRemove(webpOut)
 
-		finalWebP, err := p.finalizeVideoWebPUnderLimit(runCtx, videoPath, rawWebP, targetDur, meta)
+		finalWebP, err := p.finalizeVideoWebPUnderLimit(runCtx, videoPath, rawWebP, opts.Start, opts.Speed, visDur, meta)
 		if err != nil {
 			return 0, err
 		}
@@ -483,11 +520,21 @@ func (p *Processor) ProcessVideoToSoundSticker(ctx context.Context, videoPath st
 	return assets, nil
 }
 
-// ProcessPhotoAudioToSoundSticker converts a static photo (2-frame animated WebP when within
-// budget, contain with transparent background) and an audio file (PCM-normalized mono 48 kHz
-// OGG/Opus), embeds sound-sha256 EXIF, and validates the combined assets.
-// Runs FFmpeg stages sequentially when MediaWorkers <= 1 to respect the 1-process memory limit.
+// ProcessPhotoAudioToSoundSticker converts a static photo and audio file using default options.
 func (p *Processor) ProcessPhotoAudioToSoundSticker(ctx context.Context, imagePath, audioPath string, maxDuration float64) (*SoundStickerAssets, error) {
+	opts := DefaultSoundStickerOptions()
+	if maxDuration > 0 {
+		opts.Duration = maxDuration
+	}
+	return p.ProcessPhotoAudioToSoundStickerWithOptions(ctx, imagePath, audioPath, opts)
+}
+
+// ProcessPhotoAudioToSoundStickerWithOptions converts a static photo (2-frame animated WebP when within
+// budget, contain with transparent background) and an audio file (PCM-normalized mono 48 kHz
+// OGG/Opus with start/dur/vol/kb/speed/fx), embeds sound-sha256 EXIF, and validates the combined assets.
+// Runs FFmpeg stages sequentially when MediaWorkers <= 1 to respect the 1-process memory limit.
+func (p *Processor) ProcessPhotoAudioToSoundStickerWithOptions(ctx context.Context, imagePath, audioPath string, opts SoundStickerOptions) (*SoundStickerAssets, error) {
+	opts = normalizeSoundOptions(opts)
 	inBytes := fileSizeBytes(imagePath) + fileSizeBytes(audioPath)
 	var assets *SoundStickerAssets
 	err := p.submitJob(ctx, "sound_sticker_photo_audio", inBytes, func(runCtx context.Context) (int64, error) {
@@ -498,16 +545,19 @@ func (p *Processor) ProcessPhotoAudioToSoundSticker(ctx context.Context, imagePa
 		if err := p.validateInputDuration(audProbe.DurationSec); err != nil {
 			return 0, err
 		}
+		if opts.Start > 0 && audProbe.DurationSec > 0 && opts.Start >= audProbe.DurationSec {
+			return 0, NewUserError("Titik start melebihi durasi audio.")
+		}
 		if !audProbe.HasAudio {
 			return 0, NewUserError("File audio tidak memiliki track suara.")
 		}
 
-		targetDur := maxDuration
-		if targetDur <= 0 || targetDur > 10 {
-			targetDur = 10
-		}
-		if audProbe.DurationSec > 0 && audProbe.DurationSec < targetDur {
-			targetDur = audProbe.DurationSec
+		targetDur := opts.Duration
+		if audProbe.DurationSec > 0 {
+			remaining := (audProbe.DurationSec - opts.Start) / opts.Speed
+			if remaining > 0 && remaining < targetDur {
+				targetDur = remaining
+			}
 		}
 		if targetDur < 0.2 {
 			targetDur = 0.2
@@ -531,11 +581,11 @@ func (p *Processor) ProcessPhotoAudioToSoundSticker(ctx context.Context, imagePa
 			}()
 			go func() {
 				defer wg.Done()
-				audioBytes, waveform, audDur, audErr = p.encodeAudioToOpus(runCtx, audioPath, targetDur, audProbe.DurationSec > 0)
+				audioBytes, waveform, audDur, audErr = p.encodeAudioToOpus(runCtx, audioPath, targetDur, audProbe.DurationSec > 0, opts)
 			}()
 			wg.Wait()
 		} else {
-			audioBytes, waveform, audDur, audErr = p.encodeAudioToOpus(runCtx, audioPath, targetDur, audProbe.DurationSec > 0)
+			audioBytes, waveform, audDur, audErr = p.encodeAudioToOpus(runCtx, audioPath, targetDur, audProbe.DurationSec > 0, opts)
 			if audErr == nil {
 				rawWebP, imgErr = p.encodePhotoForSoundSticker(runCtx, imagePath)
 			}
@@ -549,7 +599,8 @@ func (p *Processor) ProcessPhotoAudioToSoundSticker(ctx context.Context, imagePa
 		}
 
 		emojis := []string{DefaultSoundStickerEmoji}
-		meta := BuildSoundStickerMetadata(p.cfg.PackName, p.cfg.PackPublisher, emojis, audioBytes)
+		packName, packPub := p.resolvePackMeta(opts.Pack, opts.Author)
+		meta := BuildSoundStickerMetadata(packName, packPub, emojis, audioBytes)
 
 		animDurMs := int(math.Round(audDur * 1000))
 		if animDurMs < 500 {
@@ -668,13 +719,16 @@ func (p *Processor) encodePhotoWithExifUnderLimit(ctx context.Context, imagePath
 	return nil, NewUserError("Gambar terlalu besar untuk dijadikan Sound Sticker.")
 }
 
-func (p *Processor) encodeAudioToOpus(ctx context.Context, inputPath string, targetDur float64, knownDuration bool) ([]byte, []byte, float64, error) {
+func (p *Processor) encodeAudioToOpus(ctx context.Context, inputPath string, targetDur float64, knownDuration bool, opts SoundStickerOptions) ([]byte, []byte, float64, error) {
 	wavOut := p.TempFilePath("ss_aud_pcm", ".wav")
 	defer SafeRemove(wavOut)
 
 	durStr := strconv.FormatFloat(targetDur, 'f', 3, 64)
-	audioFilter := buildAudioFilter(targetDur, knownDuration)
+	audioFilter := buildAudioFilter(targetDur, knownDuration, opts)
 	wavArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
+	if opts.Start > 0 {
+		wavArgs = append(wavArgs, "-ss", formatFFmpegSec(opts.Start))
+	}
 	wavArgs = append(wavArgs,
 		"-i", inputPath,
 		"-t", durStr,
@@ -691,37 +745,41 @@ func (p *Processor) encodeAudioToOpus(ctx context.Context, inputPath string, tar
 	}
 
 	waveform := computeWaveformFromWAV(wavOut, SoundStickerWaveformBars)
-	oggBytes, actualDur, err := p.encodeWAVToOpus(ctx, wavOut, targetDur)
+	oggBytes, actualDur, err := p.encodeWAVToOpus(ctx, wavOut, targetDur, opts.BitrateKbps)
 	if err != nil {
 		return nil, nil, 0, err
 	}
 	return oggBytes, waveform, actualDur, nil
 }
 
-func (p *Processor) encodeWAVToOpus(ctx context.Context, wavPath string, targetDur float64) ([]byte, float64, error) {
+func (p *Processor) encodeWAVToOpus(ctx context.Context, wavPath string, targetDur float64, initialBitrateKbps int) ([]byte, float64, error) {
 	audioOut := p.TempFilePath("ss_aud", ".ogg")
 	defer SafeRemove(audioOut)
 
-	attempts := []struct {
-		bitrate string
-		app     string
-	}{
-		{"32k", "audio"},
-		{"24k", "audio"},
-		{"16k", "voip"},
-		{"12k", "voip"},
+	if initialBitrateKbps < 8 || initialBitrateKbps > 64 {
+		initialBitrateKbps = 24
+	}
+	bitrates := []int{initialBitrateKbps}
+	for _, fallback := range []int{32, 24, 16, 12, 8} {
+		if fallback < bitrates[len(bitrates)-1] {
+			bitrates = append(bitrates, fallback)
+		}
 	}
 
-	for _, att := range attempts {
+	for _, kbps := range bitrates {
+		app := "audio"
+		if kbps < 20 {
+			app = "voip"
+		}
 		args := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
 		args = append(args,
 			"-i", wavPath,
 			"-vn",
 			"-ar", "48000", "-ac", "1",
 			"-c:a", "libopus",
-			"-b:a", att.bitrate,
+			"-b:a", fmt.Sprintf("%dk", kbps),
 			"-vbr", "on",
-			"-application", att.app,
+			"-application", app,
 			"-map_metadata", "-1",
 			"-f", "ogg",
 			audioOut,
@@ -741,11 +799,17 @@ func (p *Processor) encodeWAVToOpus(ctx context.Context, wavPath string, targetD
 			return data, actualDur, nil
 		}
 	}
-	return nil, 0, NewUserError("Audio terlalu besar untuk dijadikan Sound Sticker (maks 950 KB).")
+	return nil, 0, NewUserError("Audio terlalu besar untuk dijadikan Sound Sticker (maks 950 KB). Coba turunkan dur= atau kb=.")
 }
 
-func (p *Processor) finalizeVideoWebPUnderLimit(ctx context.Context, videoPath string, initialWebP []byte, targetDur float64, meta StickerMetadata) ([]byte, error) {
+func (p *Processor) finalizeVideoWebPUnderLimit(ctx context.Context, videoPath string, initialWebP []byte, startSec, speed, targetDur float64, meta StickerMetadata) ([]byte, error) {
 	animDurMs := int(math.Round(targetDur * 1000))
+	if animDurMs < 500 {
+		animDurMs = 500
+	}
+	if animDurMs > 10_000 {
+		animDurMs = 10_000
+	}
 	if withExif, err := InjectSoundStickerExifWithBudget(initialWebP, meta, animDurMs, p.cfg.MaxSoundStickerWebPBytes); err == nil &&
 		int64(len(withExif)) <= p.cfg.MaxSoundStickerWebPBytes {
 		return withExif, nil
@@ -766,8 +830,16 @@ func (p *Processor) finalizeVideoWebPUnderLimit(ctx context.Context, videoPath s
 
 	for _, pr := range presets {
 		side, fps, q := pr[0], pr[1], pr[2]
-		vf := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=rgba", side, side, side, side, fps)
+		var vfParts []string
+		if speed > 0 && speed != 1.0 {
+			vfParts = append(vfParts, fmt.Sprintf("setpts=PTS/%.4f", speed))
+		}
+		vfParts = append(vfParts, fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=rgba", side, side, side, side, fps))
+		vf := strings.Join(vfParts, ",")
 		args := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
+		if startSec > 0 {
+			args = append(args, "-ss", formatFFmpegSec(startSec))
+		}
 		args = append(args,
 			"-i", videoPath,
 			"-t", durStr,
@@ -794,6 +866,33 @@ func (p *Processor) finalizeVideoWebPUnderLimit(ctx context.Context, videoPath s
 		}
 		if int64(len(withExif)) <= p.cfg.MaxSoundStickerWebPBytes {
 			return withExif, nil
+		}
+	}
+
+	// Final fallback: extract a single crisp thumbnail frame at startSec wrapped as animated WebP.
+	thumbOut := p.TempFilePath("ss_vid_thumb", ".webp")
+	defer SafeRemove(thumbOut)
+	size := p.cfg.StickerSize
+	thumbArgs := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
+	if startSec > 0 {
+		thumbArgs = append(thumbArgs, "-ss", formatFFmpegSec(startSec))
+	}
+	thumbArgs = append(thumbArgs,
+		"-i", videoPath,
+		"-frames:v", "1",
+		"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,format=rgba", size, size, size, size),
+		"-c:v", "libwebp",
+		"-lossless", "0",
+		"-q:v", "75",
+		"-map_metadata", "-1",
+		thumbOut,
+	)
+	if err := p.runFFmpeg(ctx, thumbArgs, staticFFmpegTimeout); err == nil {
+		if rawThumb, readErr := os.ReadFile(thumbOut); readErr == nil {
+			if withExif, exifErr := InjectSoundStickerExifWithBudget(rawThumb, meta, animDurMs, p.cfg.MaxSoundStickerWebPBytes); exifErr == nil &&
+				int64(len(withExif)) <= p.cfg.MaxSoundStickerWebPBytes {
+				return withExif, nil
+			}
 		}
 	}
 

@@ -164,7 +164,7 @@ type PendingMedia struct {
 	Kind      string
 	TempPath  string
 	MessageID string
-	Duration  float64
+	Options   media.SoundStickerOptions
 	ExpiresAt time.Time
 }
 

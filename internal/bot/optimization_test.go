@@ -170,7 +170,7 @@ type slowMockConverter struct {
 	release chan struct{}
 }
 
-func (s *slowMockConverter) ConvertToVideoSticker(ctx context.Context, inputPath, outputPath string, duration float64) error {
+func (s *slowMockConverter) ConvertToVideoStickerWithOptions(ctx context.Context, inputPath, outputPath string, opts media.VideoStickerOptions) error {
 	select {
 	case s.started <- struct{}{}:
 	default:
@@ -180,7 +180,7 @@ func (s *slowMockConverter) ConvertToVideoSticker(ctx context.Context, inputPath
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return s.mockConverter.ConvertToVideoSticker(ctx, inputPath, outputPath, duration)
+	return s.mockConverter.ConvertToVideoStickerWithOptions(ctx, inputPath, outputPath, opts)
 }
 
 type queuedTestMessenger struct {

@@ -141,8 +141,8 @@ func TestPendingMediaStoreIsolationExpirationAndCleanup(t *testing.T) {
 	_ = os.WriteFile(p1, []byte("a"), 0o600)
 	_ = os.WriteFile(p2, []byte("b"), 0o600)
 
-	store.Set("chat1@lid", "user1@lid", PendingMedia{Kind: pendingKindPhoto, TempPath: p1, Duration: 10})
-	store.Set("chat2@lid", "user2@lid", PendingMedia{Kind: pendingKindPhoto, TempPath: p2, Duration: 10})
+	store.Set("chat1@lid", "user1@lid", PendingMedia{Kind: pendingKindPhoto, TempPath: p1, Options: media.DefaultSoundStickerOptions()})
+	store.Set("chat2@lid", "user2@lid", PendingMedia{Kind: pendingKindPhoto, TempPath: p2, Options: media.DefaultSoundStickerOptions()})
 
 	// User 1 cannot access User 2's pending media
 	if _, ok := store.Take("chat1@lid", "user2@lid"); ok {
@@ -192,10 +192,10 @@ func TestHandlerSoundStickerScenarios(t *testing.T) {
 		t.Fatalf("Scenario C failed: soundStickers=%d stickers=%+v", len(mm.soundStickers), mm.stickers)
 	}
 
-	// Scenario B (2-step): Photo with .sa -> prompt, then audio -> single Sound Sticker
+	// Scenario B (2-step): Photo with .sa options -> prompt, then audio -> single Sound Sticker preserving step-1 options
 	beforeTexts := len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("SS3A", &waE2E.Message{
-		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(".sa")},
+		ImageMessage: &waE2E.ImageMessage{Caption: proto.String(`.sa start=00:45 dur=15 vol=2 kb=16 speed=1.25 fx=bass pack="Audio Pack" author=Budi`)},
 	}))
 	if len(mm.texts) != beforeTexts+1 {
 		t.Fatalf("expected pending photo prompt, got %+v", mm.texts[beforeTexts:])
@@ -205,6 +205,9 @@ func TestHandlerSoundStickerScenarios(t *testing.T) {
 	}))
 	if len(mm.soundStickers) != 2 {
 		t.Fatalf("Scenario B (2-step) failed: expected 2 sound stickers, got %d (texts=%+v)", len(mm.soundStickers), mm.texts[beforeTexts:])
+	}
+	if mc.lastSoundOpts.Start != 45 || mc.lastSoundOpts.Duration != 15 || mc.lastSoundOpts.Volume != 2 || mc.lastSoundOpts.BitrateKbps != 16 || mc.lastSoundOpts.Speed != 1.25 || mc.lastSoundOpts.FX != "bass" || mc.lastSoundOpts.Pack != "Audio Pack" || mc.lastSoundOpts.Author != "Budi" {
+		t.Fatalf("expected 2-step .sa options preserved, got %+v", mc.lastSoundOpts)
 	}
 
 	// Scenario B (1-step): Photo with .sa replying to audio -> single Sound Sticker
