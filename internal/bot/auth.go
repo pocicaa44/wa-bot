@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -24,7 +25,6 @@ import (
 const (
 	defaultQRQuietZone = 2
 	ansiQRReset        = "\x1b[0m"
-	ansiQRInit         = "\x1b[38;5;16;48;5;231m"
 	ansiQRBlackBG      = "\x1b[48;5;16m"
 	ansiQRWhiteBG      = "\x1b[48;5;231m"
 )
@@ -36,24 +36,31 @@ func qrUseColor() bool {
 	return !strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb")
 }
 
-func terminalWidth(f *os.File) int {
+func terminalSize(f *os.File) (cols, rows int) {
 	if f == nil {
-		return 0
+		return 0, 0
 	}
 	fd := int(f.Fd())
 	if !term.IsTerminal(fd) {
-		return 0
+		return 0, 0
 	}
-	w, _, err := term.GetSize(fd)
-	if err != nil || w <= 0 {
-		return 0
+	w, h, err := term.GetSize(fd)
+	if err != nil || w <= 0 || h <= 0 {
+		return 0, 0
 	}
-	return w
+	return w, h
 }
 
-// RenderQRCode encodes code at Level L and writes a compact half-block QR code to w.
-// When ANSI color is enabled, it uses explicit pure-black-on-pure-white 256-color cells
-// so the QR stays high-contrast and non-inverted across light, dark, and themed terminals.
+func chooseQRQuietZone(qrSize, termCols int) int {
+	if termCols > 0 && termCols < 2*(qrSize+2*defaultQRQuietZone) && termCols >= 2*(qrSize+2) {
+		return 1
+	}
+	return defaultQRQuietZone
+}
+
+// RenderQRCode encodes code at Level L and writes a font-independent full-block QR code to w.
+// Uses pure ASCII double-spaces ("  ") with explicit ANSI 256-color black/white backgrounds so
+// broken Unicode half-block glyphs (▀/▄) in terminal fonts can never corrupt the QR modules.
 func RenderQRCode(w io.Writer, code string) (cols int, rows int, err error) {
 	return renderQRCode(w, code, defaultQRQuietZone, qrUseColor())
 }
@@ -62,55 +69,44 @@ func renderQRCode(w io.Writer, code string, quietZone int, useColor bool) (cols 
 	if code == "" {
 		return 0, 0, errors.New("empty QR payload")
 	}
-	if quietZone < 1 {
-		quietZone = defaultQRQuietZone
-	}
 	qrCode, err := qr.Encode(code, qr.L)
 	if err != nil {
 		return 0, 0, fmt.Errorf("encode QR: %w", err)
 	}
+	return writeEncodedQR(w, qrCode, quietZone, useColor)
+}
+
+func writeEncodedQR(w io.Writer, qrCode *qr.Code, quietZone int, useColor bool) (cols int, rows int, err error) {
+	if qrCode == nil {
+		return 0, 0, errors.New("nil QR code")
+	}
+	if quietZone < 1 {
+		quietZone = defaultQRQuietZone
+	}
 
 	size := qrCode.Size
-	cols = size + 2*quietZone
-	estRows := (cols + 1) / 2
+	modules := size + 2*quietZone
+	cols = modules * 2
+	rows = modules
 
 	var buf bytes.Buffer
-	buf.Grow(cols * estRows * 8)
+	buf.Grow(cols * rows * 4)
 
-	for y := -quietZone; y < size+quietZone; y += 2 {
-		rows++
+	for y := -quietZone; y < size+quietZone; y++ {
 		if useColor {
-			buf.WriteString(ansiQRInit)
+			buf.WriteString(ansiQRWhiteBG)
 			blackBG := false
 			for x := -quietZone; x < size+quietZone; x++ {
-				top := qrCode.Black(x, y)
-				bot := qrCode.Black(x, y+1)
-				switch {
-				case top && bot:
+				if qrCode.Black(x, y) {
 					if !blackBG {
 						buf.WriteString(ansiQRBlackBG)
 						blackBG = true
 					}
-					buf.WriteByte(' ')
-				case !top && !bot:
-					if blackBG {
-						buf.WriteString(ansiQRWhiteBG)
-						blackBG = false
-					}
-					buf.WriteByte(' ')
-				case top && !bot:
-					if blackBG {
-						buf.WriteString(ansiQRWhiteBG)
-						blackBG = false
-					}
-					buf.WriteString("▀")
-				default:
-					if blackBG {
-						buf.WriteString(ansiQRWhiteBG)
-						blackBG = false
-					}
-					buf.WriteString("▄")
+				} else if blackBG {
+					buf.WriteString(ansiQRWhiteBG)
+					blackBG = false
 				}
+				buf.WriteString("  ")
 			}
 			buf.WriteString(ansiQRReset)
 			buf.WriteByte('\n')
@@ -118,17 +114,10 @@ func renderQRCode(w io.Writer, code string, quietZone int, useColor bool) (cols 
 		}
 
 		for x := -quietZone; x < size+quietZone; x++ {
-			top := qrCode.Black(x, y)
-			bot := qrCode.Black(x, y+1)
-			switch {
-			case top && bot:
-				buf.WriteByte(' ')
-			case !top && !bot:
-				buf.WriteString("█")
-			case top && !bot:
-				buf.WriteString("▄")
-			default:
-				buf.WriteString("▀")
+			if qrCode.Black(x, y) {
+				buf.WriteString("  ")
+			} else {
+				buf.WriteString("██")
 			}
 		}
 		buf.WriteByte('\n')
@@ -138,6 +127,16 @@ func renderQRCode(w io.Writer, code string, quietZone int, useColor bool) (cols 
 		return 0, 0, err
 	}
 	return cols, rows, nil
+}
+
+func saveEncodedQRPNG(path string, qrCode *qr.Code) error {
+	if path == "" || qrCode == nil {
+		return errors.New("invalid QR PNG path or code")
+	}
+	if err := config.EnsureDir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	return os.WriteFile(path, qrCode.PNG(), 0o600)
 }
 
 func formatQRHeader(attempt int, timeout time.Duration) string {
@@ -269,10 +268,17 @@ func LinkDevice(ctx context.Context, client *whatsmeow.Client, cfg config.Config
 	}
 
 	var qrOut io.Writer = os.Stdout
+	var qrPNGPath string
 	if method == "qr" {
 		restoreConsole := colorable.EnableColorsStdout(nil)
 		defer restoreConsole()
 		qrOut = colorable.NewColorableStdout()
+		if cfg.TmpDir != "" {
+			qrPNGPath = filepath.Join(cfg.TmpDir, "qr.png")
+			defer func() {
+				_ = os.Remove(qrPNGPath)
+			}()
+		}
 	}
 
 	qrAttempt := 0
@@ -283,22 +289,43 @@ func LinkDevice(ctx context.Context, client *whatsmeow.Client, cfg config.Config
 		case "code":
 			if method == "qr" {
 				qrAttempt++
-				var qrBuf bytes.Buffer
-				cols, _, qrErr := RenderQRCode(&qrBuf, evt.Code)
-				if qrErr != nil {
-					log.Printf("[Auth] Gagal membuat QR code: %v", qrErr)
+				qrCode, encErr := qr.Encode(evt.Code, qr.L)
+				if encErr != nil {
+					log.Printf("[Auth] Gagal membuat QR code: %v", encErr)
 					continue
 				}
+				pngSaved := false
+				if qrPNGPath != "" {
+					if saveErr := saveEncodedQRPNG(qrPNGPath, qrCode); saveErr == nil {
+						pngSaved = true
+					}
+				}
+
+				termCols, termRows := terminalSize(os.Stdout)
+				qz := chooseQRQuietZone(qrCode.Size, termCols)
+
+				var qrBuf bytes.Buffer
+				cols, rows, qrErr := writeEncodedQR(&qrBuf, qrCode, qz, qrUseColor())
+				if qrErr != nil {
+					log.Printf("[Auth] Gagal merender QR code: %v", qrErr)
+					continue
+				}
+
 				fmt.Fprintf(os.Stdout, "\n%s\n", formatQRHeader(qrAttempt, evt.Timeout))
-				if termCols := terminalWidth(os.Stdout); termCols > 0 && termCols < cols {
-					fmt.Fprintf(os.Stdout, "[Auth] Lebar terminal (%d kolom) lebih sempit dari QR (%d kolom). Perlebar terminal, perkecil zoom, atau gunakan AUTH_METHOD=pairing.\n", termCols, cols)
+				if termCols > 0 && termCols < cols {
+					fmt.Fprintf(os.Stdout, "[Auth] Lebar terminal (%d kolom) lebih sempit dari QR (%d kolom) - QR bisa terpotong/wrap. Perkecil zoom terminal (Ctrl + -), perlebar jendela, atau gunakan AUTH_METHOD=pairing.\n", termCols, cols)
+				} else if termRows > 0 && termRows < rows+2 {
+					fmt.Fprintf(os.Stdout, "[Auth] Tinggi terminal (%d baris) lebih pendek dari QR (%d baris). Perkecil zoom font terminal (Ctrl + -) agar seluruh QR terlihat utuh.\n", termRows, rows)
 				}
 				if _, writeErr := qrOut.Write(qrBuf.Bytes()); writeErr != nil {
 					log.Printf("[Auth] Gagal menulis QR code ke terminal: %v", writeErr)
 					continue
 				}
+				if pngSaved {
+					fmt.Fprintf(os.Stdout, "QR PNG tersimpan di: %s\n", qrPNGPath)
+				}
 				if qrAttempt == 1 {
-					fmt.Fprintln(os.Stdout, "Tips: jika QR sulit dipindai, perkecil zoom font terminal atau gunakan AUTH_METHOD=pairing.")
+					fmt.Fprintln(os.Stdout, "Tips: perkecil zoom font terminal jika QR terpotong, atau gunakan AUTH_METHOD=pairing.")
 				}
 			} else if !pairingRequested {
 				pairingRequested = true

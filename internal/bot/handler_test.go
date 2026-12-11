@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,7 +12,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -558,13 +558,13 @@ func TestPromptLineCtxHonorsCancellation(t *testing.T) {
 	}
 }
 
-func decodeANSILineToHalfPixels(t *testing.T, line string) (topRow, botRow []bool) {
+func decodeANSIFullBlockLine(t *testing.T, line string) []bool {
 	t.Helper()
 	if !strings.HasSuffix(line, ansiQRReset) {
 		t.Fatalf("line missing ANSI reset suffix: %q", line)
 	}
-	fgBlack := false
 	bgBlack := false
+	var cols []bool
 	for i := 0; i < len(line); {
 		if line[i] == '\x1b' && i+1 < len(line) && line[i+1] == '[' {
 			end := strings.IndexByte(line[i:], 'm')
@@ -573,15 +573,11 @@ func decodeANSILineToHalfPixels(t *testing.T, line string) (topRow, botRow []boo
 			}
 			seq := line[i : i+end+1]
 			switch seq {
-			case ansiQRInit:
-				fgBlack = true
-				bgBlack = false
 			case ansiQRBlackBG:
 				bgBlack = true
 			case ansiQRWhiteBG:
 				bgBlack = false
 			case ansiQRReset:
-				fgBlack = false
 				bgBlack = false
 			default:
 				t.Fatalf("unexpected ANSI sequence %q", seq)
@@ -590,27 +586,17 @@ func decodeANSILineToHalfPixels(t *testing.T, line string) (topRow, botRow []boo
 			continue
 		}
 
-		r, width := utf8.DecodeRuneInString(line[i:])
-		switch r {
-		case ' ':
-			topRow = append(topRow, bgBlack)
-			botRow = append(botRow, bgBlack)
-		case '▀':
-			topRow = append(topRow, fgBlack)
-			botRow = append(botRow, bgBlack)
-		case '▄':
-			topRow = append(topRow, bgBlack)
-			botRow = append(botRow, fgBlack)
-		default:
-			t.Fatalf("unexpected glyph %q in colored QR line", r)
+		// Every colored QR module must be pure ASCII space pairs (no Unicode half-block glyphs).
+		if i+1 >= len(line) || line[i] != ' ' || line[i+1] != ' ' {
+			t.Fatalf("expected pure ASCII double-space module at offset %d in %q", i, line)
 		}
-		i += width
+		cols = append(cols, bgBlack)
+		i += 2
 	}
-	return topRow, botRow
+	return cols
 }
 
-func TestRenderQRCodePixelAccurateAndCompact(t *testing.T) {
-	// Realistic ~205-byte WhatsApp Multi-Device QR payload.
+func TestRenderQRCodeFullBlockPixelAccurateAndPNG(t *testing.T) {
 	payload := "2@abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/==,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=,CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=,1"
 	expected, err := qr.Encode(payload, qr.L)
 	if err != nil {
@@ -622,8 +608,12 @@ func TestRenderQRCodePixelAccurateAndCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderQRCode colored failed: %v", err)
 	}
-	if cols > 80 {
-		t.Fatalf("expected QR width <= 80 cols for standard terminal, got %d", cols)
+	wantModules := expected.Size + 2*defaultQRQuietZone
+	if cols != wantModules*2 || rows != wantModules {
+		t.Fatalf("expected %dx%d, got %dx%d", wantModules*2, wantModules, cols, rows)
+	}
+	if strings.ContainsAny(colored.String(), "▀▄█") {
+		t.Fatal("colored full-block QR must not contain Unicode block glyphs")
 	}
 
 	lines := strings.Split(strings.TrimSuffix(colored.String(), "\n"), "\n")
@@ -631,19 +621,13 @@ func TestRenderQRCodePixelAccurateAndCompact(t *testing.T) {
 		t.Fatalf("expected %d lines, got %d", rows, len(lines))
 	}
 
-	var pixels [][]bool
-	for rowIdx, line := range lines {
-		top, bot := decodeANSILineToHalfPixels(t, line)
-		if len(top) != cols || len(bot) != cols {
-			t.Fatalf("row %d: expected %d visible cols, got top=%d bot=%d", rowIdx, cols, len(top), len(bot))
+	for py, line := range lines {
+		modules := decodeANSIFullBlockLine(t, line)
+		if len(modules) != wantModules {
+			t.Fatalf("row %d: expected %d modules, got %d", py, wantModules, len(modules))
 		}
-		pixels = append(pixels, top, bot)
-	}
-
-	// Verify every single rendered pixel (including top/bottom/left/right quiet zones) matches qr.Code exactly.
-	for py, row := range pixels {
 		qy := py - defaultQRQuietZone
-		for px, isBlack := range row {
+		for px, isBlack := range modules {
 			qx := px - defaultQRQuietZone
 			want := expected.Black(qx, qy)
 			if isBlack != want {
@@ -652,43 +636,54 @@ func TestRenderQRCodePixelAccurateAndCompact(t *testing.T) {
 		}
 	}
 
-	// Specifically verify no black bottom bar in quiet zone (regression against qrterminal/v3).
-	for px, isBlack := range pixels[len(pixels)-1] {
-		if isBlack {
-			t.Fatalf("bottom quiet zone row has black pixel at x=%d", px)
-		}
+	// Verify quiet zone adapts to 1 module when terminal width fits qz=1 but not qz=2.
+	if got := chooseQRQuietZone(57, 118); got != 1 {
+		t.Fatalf("expected quietZone=1 for 118-col terminal on 57-module QR, got %d", got)
+	}
+	if got := chooseQRQuietZone(57, 130); got != defaultQRQuietZone {
+		t.Fatalf("expected quietZone=%d for 130-col terminal, got %d", defaultQRQuietZone, got)
 	}
 
-	// Verify plain-text NO_COLOR mode also decodes cleanly without ANSI escapes or black borders.
-	var plain bytes.Buffer
-	pCols, pRows, err := renderQRCode(&plain, payload, defaultQRQuietZone, false)
+	// Verify PNG fallback output is a valid square PNG with 4-module quiet zone.
+	pngPath := filepath.Join(t.TempDir(), "qr.png")
+	if err := saveEncodedQRPNG(pngPath, expected); err != nil {
+		t.Fatalf("saveEncodedQRPNG failed: %v", err)
+	}
+	f, err := os.Open(pngPath)
 	if err != nil {
-		t.Fatalf("renderQRCode plain failed: %v", err)
+		t.Fatalf("open qr.png failed: %v", err)
+	}
+	defer f.Close()
+	imgCfg, err := png.DecodeConfig(f)
+	if err != nil {
+		t.Fatalf("png.DecodeConfig failed: %v", err)
+	}
+	wantPx := (expected.Size + 8) * expected.Scale
+	if imgCfg.Width != wantPx || imgCfg.Height != wantPx {
+		t.Fatalf("expected %dx%d PNG, got %dx%d", wantPx, wantPx, imgCfg.Width, imgCfg.Height)
+	}
+
+	// Verify NO_COLOR mode disables ANSI sequences and preserves clean borders.
+	t.Setenv("NO_COLOR", "1")
+	var plain bytes.Buffer
+	pCols, pRows, err := RenderQRCode(&plain, payload)
+	if err != nil {
+		t.Fatalf("RenderQRCode with NO_COLOR failed: %v", err)
 	}
 	if pCols != cols || pRows != rows {
 		t.Fatalf("plain dimensions (%dx%d) != colored (%dx%d)", pCols, pRows, cols, rows)
 	}
 	if strings.Contains(plain.String(), "\x1b[") {
-		t.Fatal("plain QR must not contain ANSI escape sequences")
+		t.Fatal("expected NO_COLOR=1 to disable ANSI codes")
 	}
 	plainLines := strings.Split(strings.TrimSuffix(plain.String(), "\n"), "\n")
-	if plainLines[0] != strings.Repeat("█", pCols) || plainLines[len(plainLines)-1] != strings.Repeat("█", pCols) {
-		t.Fatal("plain QR top and bottom quiet zone borders must be solid white blocks")
+	if plainLines[0] != strings.Repeat("██", wantModules) || plainLines[len(plainLines)-1] != strings.Repeat("██", wantModules) {
+		t.Fatal("plain QR top and bottom quiet zones must be solid white blocks")
 	}
 
-	// Verify empty payload fails gracefully instead of panicking.
+	// Verify empty payload fails gracefully.
 	if _, _, err := RenderQRCode(&plain, ""); err == nil {
 		t.Fatal("expected error for empty QR payload")
-	}
-
-	// Verify NO_COLOR disables ANSI escape sequences via RenderQRCode.
-	t.Setenv("NO_COLOR", "1")
-	var noColorBuf bytes.Buffer
-	if _, _, err := RenderQRCode(&noColorBuf, payload); err != nil {
-		t.Fatalf("RenderQRCode with NO_COLOR failed: %v", err)
-	}
-	if strings.Contains(noColorBuf.String(), "\x1b[") {
-		t.Fatal("expected NO_COLOR=1 to disable ANSI codes")
 	}
 
 	// Verify header formatting.
