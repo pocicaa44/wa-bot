@@ -133,7 +133,7 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 	if chat.IsEmpty() || evt.Info.IsGroup || chat.Server == types.BroadcastServer || chat.IsBroadcastList() {
 		return
 	}
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 	if hygiene.IsExcludedJID(jidStr) {
 		return
 	}
@@ -228,7 +228,7 @@ func (h *Handler) sendTrackedText(ctx context.Context, chat types.JID, text stri
 		return nil
 	}
 	if ref != nil && h.hygiene != nil {
-		h.hygiene.Store().RecordOutgoing(chat.String(), ref)
+		h.hygiene.Store().RecordOutgoing(chat.ToNonAD().String(), ref)
 	}
 	return ref
 }
@@ -239,7 +239,7 @@ func (h *Handler) sendTrackedSticker(ctx context.Context, chat types.JID, webpBy
 		return nil, err
 	}
 	if ref != nil && h.hygiene != nil {
-		h.hygiene.Store().RecordOutgoing(chat.String(), ref)
+		h.hygiene.Store().RecordOutgoing(chat.ToNonAD().String(), ref)
 	}
 	return ref, nil
 }
@@ -250,7 +250,7 @@ func (h *Handler) sendTrackedSoundSticker(ctx context.Context, chat types.JID, a
 		return nil, err
 	}
 	if ref != nil && h.hygiene != nil {
-		h.hygiene.Store().RecordOutgoing(chat.String(), ref)
+		h.hygiene.Store().RecordOutgoing(chat.ToNonAD().String(), ref)
 	}
 	return ref, nil
 }
@@ -269,7 +269,7 @@ func (h *Handler) resolvePackMeta(pack, author string) (string, string) {
 
 func (h *Handler) handleSoundStickerCommand(ctx context.Context, evt *events.Message, rawText string, content, quoted *waE2E.Message) {
 	chat := evt.Info.Chat
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
 
 	parsed := media.ParseSoundStickerCommand(rawText)
@@ -327,7 +327,7 @@ func (h *Handler) handleSoundStickerCommand(ctx context.Context, evt *events.Mes
 
 func (h *Handler) processVideoSoundSticker(ctx context.Context, evt *events.Message, videoMsg *waE2E.VideoMessage, opts media.SoundStickerOptions, warning string) {
 	chat := evt.Info.Chat
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 
 	if !h.tryLockVideo(jidStr) {
 		h.sendTrackedText(ctx, chat, "Tunggu, stiker sebelumnya sedang diproses.", evt)
@@ -400,7 +400,7 @@ func (h *Handler) processVideoSoundSticker(ctx context.Context, evt *events.Mess
 
 func (h *Handler) savePendingPhoto(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, opts media.SoundStickerOptions, warning string) {
 	chat := evt.Info.Chat
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
 
 	if warning != "" {
@@ -425,7 +425,7 @@ func (h *Handler) savePendingPhoto(ctx context.Context, evt *events.Message, img
 
 func (h *Handler) savePendingAudio(ctx context.Context, evt *events.Message, audMsg *waE2E.AudioMessage, opts media.SoundStickerOptions, warning string) {
 	chat := evt.Info.Chat
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
 
 	if warning != "" {
@@ -455,7 +455,7 @@ func (h *Handler) savePendingAudio(ctx context.Context, evt *events.Message, aud
 
 func (h *Handler) completePendingPhotoWithAudio(ctx context.Context, evt *events.Message, audMsg *waE2E.AudioMessage, overrideOpts media.SoundStickerOptions, explicit map[string]bool) {
 	chat := evt.Info.Chat
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
 
 	pendingPhoto, ok := h.pending.Take(jidStr, senderStr)
@@ -493,7 +493,7 @@ func (h *Handler) completePendingPhotoWithAudio(ctx context.Context, evt *events
 
 func (h *Handler) completePendingAudioWithPhoto(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, overrideOpts media.SoundStickerOptions, explicit map[string]bool) {
 	chat := evt.Info.Chat
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 	senderStr := evt.Info.Sender.ToNonAD().String()
 
 	pendingAudio, ok := h.pending.Take(jidStr, senderStr)
@@ -526,7 +526,7 @@ func (h *Handler) completePendingAudioWithPhoto(ctx context.Context, evt *events
 
 func (h *Handler) processDirectPhotoAudioSoundSticker(ctx context.Context, evt *events.Message, imgMsg *waE2E.ImageMessage, audMsg *waE2E.AudioMessage, opts media.SoundStickerOptions, warning string) {
 	chat := evt.Info.Chat
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 
 	if !h.tryLockVideo(jidStr) {
 		h.sendTrackedText(ctx, chat, "Tunggu, stiker sebelumnya sedang diproses.", evt)
@@ -681,7 +681,7 @@ func (h *Handler) processVideoTask(
 	warning string,
 ) {
 	chat := evt.Info.Chat
-	jidStr := chat.String()
+	jidStr := chat.ToNonAD().String()
 
 	if mediaScope == nil {
 		h.sendTrackedText(ctx, chat, "Balas sebuah video dengan perintah ini.", evt)
@@ -845,11 +845,11 @@ func incomingEventToRef(evt *events.Message) *hygiene.MessageRef {
 	}
 	ts := evt.Info.Timestamp.Unix()
 	if ts <= 0 {
-		ts = 0
+		ts = time.Now().Unix()
 	}
 	return &hygiene.MessageRef{
 		Key: hygiene.MessageKeyRef{
-			RemoteJID: evt.Info.Chat.String(),
+			RemoteJID: evt.Info.Chat.ToNonAD().String(),
 			ID:        evt.Info.ID,
 			FromMe:    evt.Info.IsFromMe,
 		},

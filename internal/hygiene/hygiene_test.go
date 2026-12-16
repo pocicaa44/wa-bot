@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,15 +14,26 @@ import (
 )
 
 type fakeBackend struct {
-	mu            sync.Mutex
-	hasKey        bool
-	patches       []appstate.PatchInfo
-	fetchCalls    []bool // true = fullSync
-	failNextSend  error
-	sendDelay     time.Duration
-	inFlightSends int
-	maxConcurrent int
-	altJIDs       map[string]types.JID
+	mu             sync.Mutex
+	hasKey         bool
+	connected      *bool
+	enableKeyOnNth int
+	patches        []appstate.PatchInfo
+	fetchCalls     []bool // true = fullSync
+	failNextSend   error
+	sendDelay      time.Duration
+	inFlightSends  int
+	maxConcurrent  int
+	altJIDs        map[string]types.JID
+}
+
+func (f *fakeBackend) IsConnected() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.connected == nil {
+		return true
+	}
+	return *f.connected
 }
 
 func (f *fakeBackend) HasAppStateKey(ctx context.Context) (bool, error) {
@@ -33,6 +45,9 @@ func (f *fakeBackend) HasAppStateKey(ctx context.Context) (bool, error) {
 func (f *fakeBackend) FetchAppState(ctx context.Context, name appstate.WAPatchName, fullSync, onlyIfNotSynced bool) error {
 	f.mu.Lock()
 	f.fetchCalls = append(f.fetchCalls, fullSync)
+	if f.enableKeyOnNth > 0 && len(f.fetchCalls) >= f.enableKeyOnNth {
+		f.hasKey = true
+	}
 	f.mu.Unlock()
 	return nil
 }
@@ -152,16 +167,28 @@ func TestArchiveAndClearExpiredChats(t *testing.T) {
 		t.Fatal("expected chat to be marked archived")
 	}
 
-	// Advance 25 hours -> ClearExpiredChats emits clearChat (deleteMedia=1) + deleteChat (deleteMedia=1)
+	// Advance 25 hours -> ClearExpiredChats emits deleteMessageForMe + clearChat (deleteMedia=1) + deleteChat (deleteMedia=1)
 	now = now.Add(25 * time.Hour)
 	cleared := mgr.ClearExpiredChats(context.Background())
 	if cleared != 1 {
 		t.Fatalf("expected 1 cleared chat, got %d", cleared)
 	}
-	if len(backend.patches) != 2 {
-		t.Fatalf("expected 2 patches total, got %d", len(backend.patches))
+	if len(backend.patches) != 3 {
+		t.Fatalf("expected 3 patches total (archive, deleteMessageForMe, clear+delete), got %d", len(backend.patches))
 	}
-	deletePatch := backend.patches[1]
+	msgDelPatch := backend.patches[1]
+	if msgDelPatch.Type != appstate.WAPatchRegularHigh || len(msgDelPatch.Mutations) != 1 {
+		t.Fatalf("unexpected deleteMessageForMe patch: %+v", msgDelPatch)
+	}
+	dfmMut := msgDelPatch.Mutations[0]
+	if dfmMut.Version != 3 || dfmMut.Index[0] != appstate.IndexDeleteMessageForMe || dfmMut.Index[1] != jid || dfmMut.Index[2] != "MSG1" || dfmMut.Index[3] != "0" || dfmMut.Index[4] != "0" {
+		t.Fatalf("unexpected deleteMessageForMe mutation: %+v", dfmMut)
+	}
+	if !dfmMut.Value.GetDeleteMessageForMeAction().GetDeleteMedia() || dfmMut.Value.GetDeleteMessageForMeAction().GetMessageTimestamp() == 0 {
+		t.Fatalf("expected deleteMedia=true and non-zero messageTimestamp: %+v", dfmMut.Value.GetDeleteMessageForMeAction())
+	}
+
+	deletePatch := backend.patches[2]
 	if deletePatch.Type != appstate.WAPatchRegularHigh || len(deletePatch.Mutations) != 2 {
 		t.Fatalf("unexpected auto-delete patch: %+v", deletePatch)
 	}
@@ -257,10 +284,17 @@ func TestAutoDeleteResolvesAltJIDAndUsesMaxActivityCutoff(t *testing.T) {
 	if cleared := mgr.ClearExpiredChats(context.Background()); cleared != 1 {
 		t.Fatalf("expected 1 cleared chat, got %d", cleared)
 	}
-	if len(backend.patches) != 1 || len(backend.patches[0].Mutations) != 4 {
-		t.Fatalf("expected 4 mutations (clear+delete for LID and PN), got %+v", backend.patches)
+	if len(backend.patches) != 2 {
+		t.Fatalf("expected 2 patches (deleteMessageForMe + auto-delete), got %+v", backend.patches)
 	}
-	muts := backend.patches[0].Mutations
+	msgMuts := backend.patches[0].Mutations
+	if len(msgMuts) != 2 || msgMuts[0].Index[0] != appstate.IndexDeleteMessageForMe || msgMuts[0].Index[1] != lidJID || msgMuts[1].Index[1] != pnJID.String() {
+		t.Fatalf("unexpected deleteMessageForMe mutations for LID+PN: %+v", msgMuts)
+	}
+	if len(backend.patches[1].Mutations) != 4 {
+		t.Fatalf("expected 4 mutations (clear+delete for LID and PN), got %+v", backend.patches[1].Mutations)
+	}
+	muts := backend.patches[1].Mutations
 	if muts[0].Index[1] != lidJID || muts[1].Index[1] != lidJID || muts[2].Index[1] != pnJID.String() || muts[3].Index[1] != pnJID.String() {
 		t.Fatalf("unexpected mutation target JIDs: %+v", muts)
 	}
@@ -330,8 +364,8 @@ func TestConcurrentFlushNeverRacesAppState(t *testing.T) {
 	if backend.maxConcurrent > 1 {
 		t.Fatalf("expected serialized SendAppState (maxConcurrent <= 1), got %d", backend.maxConcurrent)
 	}
-	if len(backend.patches) != 1 {
-		t.Fatalf("expected exactly 1 clear patch across 5 concurrent flushes, got %d", len(backend.patches))
+	if len(backend.patches) != 2 {
+		t.Fatalf("expected exactly 2 patches (deleteMessageForMe + clear/delete) across 5 concurrent flushes, got %d", len(backend.patches))
 	}
 }
 
@@ -364,10 +398,217 @@ func TestAppStateLTHashRecoveryAndRetry(t *testing.T) {
 	}
 
 	// Expect FetchAppState(fullSync=false) before send, then FetchAppState(fullSync=true) on LTHash mismatch
-	if len(backend.fetchCalls) != 2 || backend.fetchCalls[0] != false || backend.fetchCalls[1] != true {
+	if len(backend.fetchCalls) < 2 || backend.fetchCalls[0] != false || backend.fetchCalls[1] != true {
 		t.Fatalf("unexpected FetchAppState fullSync sequence: %v", backend.fetchCalls)
 	}
-	if len(backend.patches) != 1 {
-		t.Fatalf("expected 1 successful patch after retry, got %d", len(backend.patches))
+	if len(backend.patches) != 2 {
+		t.Fatalf("expected 2 successful patches after retry (deleteMessageForMe + clear/delete), got %d", len(backend.patches))
 	}
+}
+
+func TestDeleteForMeInActiveChatPreservesRecentMessages(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seen_jids.json")
+	store := NewStore(dir, path)
+
+	t0 := time.Unix(1700000000, 0)
+	cur := t0
+	store.nowFn = func() time.Time { return cur }
+
+	jid := "628123456789@s.whatsapp.net"
+	// Day 1 messages (incoming + outgoing)
+	store.RecordIncoming(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "OLD_IN", FromMe: false},
+		MessageTimestamp: t0.Unix(),
+	})
+	store.MarkArchived(jid)
+	store.RecordOutgoing(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "OLD_OUT", FromMe: true},
+		MessageTimestamp: t0.Add(5 * time.Second).Unix(),
+	})
+
+	// Day 2 (22 hours later) -> user continues chatting, resetting LastActivity
+	cur = t0.Add(22 * time.Hour)
+	store.RecordIncoming(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "NEW_IN", FromMe: false},
+		MessageTimestamp: cur.Unix(),
+	})
+	store.RecordOutgoing(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "NEW_OUT", FromMe: true},
+		MessageTimestamp: cur.Add(3 * time.Second).Unix(),
+	})
+
+	backend := &fakeBackend{hasKey: true}
+	mgr := NewManager(store, backend, 24*time.Hour, 30*time.Minute)
+	mgr.paceFn = func(ctx context.Context) {}
+
+	// At t0 + 25h: Day 1 messages are >24h old while Day 2 messages are only 3h old.
+	cur = t0.Add(25 * time.Hour)
+	mgr.nowFn = func() time.Time { return cur }
+
+	affected := mgr.ClearExpiredChats(context.Background())
+	if affected != 1 {
+		t.Fatalf("expected 1 affected chat, got %d", affected)
+	}
+	if len(backend.patches) != 1 {
+		t.Fatalf("expected 1 patch (deleteMessageForMe only, no clearChat/deleteChat), got %d: %+v", len(backend.patches), backend.patches)
+	}
+	muts := backend.patches[0].Mutations
+	if len(muts) != 2 {
+		t.Fatalf("expected 2 deleteMessageForMe mutations, got %d", len(muts))
+	}
+	if muts[0].Index[0] != appstate.IndexDeleteMessageForMe || muts[0].Index[2] != "OLD_IN" || muts[0].Index[3] != "0" {
+		t.Fatalf("unexpected first mutation: %+v", muts[0])
+	}
+	if muts[1].Index[0] != appstate.IndexDeleteMessageForMe || muts[1].Index[2] != "OLD_OUT" || muts[1].Index[3] != "1" {
+		t.Fatalf("unexpected second mutation: %+v", muts[1])
+	}
+
+	entry := store.Snapshot()[jid]
+	if entry.Deleted {
+		t.Fatal("active chat must not be marked Deleted while recent messages remain")
+	}
+	if len(entry.Messages) != 2 || entry.Messages[0].Key.ID != "NEW_IN" || entry.Messages[1].Key.ID != "NEW_OUT" {
+		t.Fatalf("expected only NEW_IN and NEW_OUT to remain, got %+v", entry.Messages)
+	}
+
+	// Running again immediately does nothing
+	if again := mgr.ClearExpiredChats(context.Background()); again != 0 {
+		t.Fatalf("expected 0 affected on repeat run, got %d", again)
+	}
+
+	// Flush and reload -> verifies remaining messages survive restart
+	if err := store.Flush(); err != nil {
+		t.Fatalf("Flush failed: %v", err)
+	}
+	reloaded := NewStore(dir, path)
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if len(reloaded.Snapshot()[jid].Messages) != 2 {
+		t.Fatalf("expected 2 remaining messages after reload, got %+v", reloaded.Snapshot()[jid].Messages)
+	}
+}
+
+func TestSimulatedOldMessageTimestampDeletedForMe(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seen_jids.json")
+	store := NewStore(dir, path)
+
+	now := time.Unix(1760000000, 0)
+	// Store wall clock is current, simulating offline/backdated messages with >24h timestamps.
+	store.nowFn = func() time.Time { return now }
+
+	jid := "628987654321@s.whatsapp.net"
+	oldTS := now.Add(-25 * time.Hour).Unix()
+	freshTS := now.Add(-1 * time.Hour).Unix()
+
+	store.RecordIncoming(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "SIM_OLD_IN", FromMe: false},
+		MessageTimestamp: oldTS,
+	})
+	store.MarkArchived(jid)
+	store.RecordOutgoing(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "SIM_FRESH_OUT", FromMe: true},
+		MessageTimestamp: freshTS,
+	})
+
+	backend := &fakeBackend{hasKey: true}
+	mgr := NewManager(store, backend, 24*time.Hour, 30*time.Minute)
+	mgr.nowFn = func() time.Time { return now }
+	mgr.paceFn = func(ctx context.Context) {}
+
+	if affected := mgr.ClearExpiredChats(context.Background()); affected != 1 {
+		t.Fatalf("expected 1 affected chat, got %d", affected)
+	}
+	if len(backend.patches) != 1 || len(backend.patches[0].Mutations) != 1 {
+		t.Fatalf("expected 1 deleteMessageForMe mutation, got %+v", backend.patches)
+	}
+	mut := backend.patches[0].Mutations[0]
+	if mut.Index[0] != appstate.IndexDeleteMessageForMe || mut.Index[2] != "SIM_OLD_IN" {
+		t.Fatalf("expected SIM_OLD_IN to be deleted for me, got %+v", mut)
+	}
+	if mut.Value.GetDeleteMessageForMeAction().GetMessageTimestamp() != oldTS {
+		t.Fatalf("expected timestamp %d, got %d", oldTS, mut.Value.GetDeleteMessageForMeAction().GetMessageTimestamp())
+	}
+	rem := store.Snapshot()[jid].Messages
+	if len(rem) != 1 || rem[0].Key.ID != "SIM_FRESH_OUT" {
+		t.Fatalf("expected SIM_FRESH_OUT to remain, got %+v", rem)
+	}
+}
+
+func TestCleanupSchedulerRunsAndRecoversAppStateKey(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seen_jids.json")
+	store := NewStore(dir, path)
+
+	now := time.Unix(1760000000, 0)
+	store.nowFn = func() time.Time { return now }
+
+	jid := "628111222333@s.whatsapp.net"
+	store.RecordIncoming(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "SCHED_OLD_1", FromMe: false},
+		MessageTimestamp: now.Add(-26 * time.Hour).Unix(),
+	})
+	store.MarkArchived(jid)
+
+	var connected atomic.Bool
+	connected.Store(false)
+
+	backend := &fakeBackend{
+		hasKey:         false,
+		enableKeyOnNth: 1,
+		connected:      new(bool),
+	}
+	// Wire dynamic connection state via wrapper
+	dynBackend := &dynamicConnBackend{fakeBackend: backend, connected: &connected}
+
+	mgr := NewManager(store, dynBackend, 24*time.Hour, 15*time.Millisecond)
+	mgr.nowFn = func() time.Time { return now }
+	mgr.paceFn = func(ctx context.Context) {}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mgr.StartCleanupScheduler(ctx)
+	// Calling StartCleanupScheduler again with same active parent must be idempotent
+	mgr.StartCleanupScheduler(ctx)
+
+	time.Sleep(45 * time.Millisecond)
+	backend.mu.Lock()
+	offlinePatches := len(backend.patches)
+	backend.mu.Unlock()
+	if offlinePatches != 0 {
+		t.Fatalf("expected 0 patches while disconnected, got %d", offlinePatches)
+	}
+
+	// Simulate reconnect: scheduler recovers key on tick and deletes expired message
+	connected.Store(true)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		backend.mu.Lock()
+		n := len(backend.patches)
+		backend.mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mgr.StopCleanupScheduler()
+
+	backend.mu.Lock()
+	patches := append([]appstate.PatchInfo(nil), backend.patches...)
+	backend.mu.Unlock()
+	if len(patches) < 1 || patches[0].Mutations[0].Index[0] != appstate.IndexDeleteMessageForMe || patches[0].Mutations[0].Index[2] != "SCHED_OLD_1" {
+		t.Fatalf("expected scheduler to emit deleteMessageForMe after reconnect, got %+v", patches)
+	}
+}
+
+type dynamicConnBackend struct {
+	*fakeBackend
+	connected *atomic.Bool
+}
+
+func (d *dynamicConnBackend) IsConnected() bool {
+	return d.connected.Load()
 }

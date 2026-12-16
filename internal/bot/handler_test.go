@@ -488,6 +488,14 @@ func TestAppOnEventTracksIsFromMeForExistingChatsAndSkipsOwnChat(t *testing.T) {
 	if _, exists := app.hygiene.Store().Snapshot()[ownPN.String()]; exists {
 		t.Fatal("expected self-chat not to be tracked in hygiene store")
 	}
+
+	// Zero-timestamp incoming event falls back to non-zero timestamp instead of 0
+	zeroEvt := makeDMMessage("ZERO_TS", &waE2E.Message{Conversation: proto.String("hi")})
+	zeroEvt.Info.Timestamp = time.Time{}
+	ref := incomingEventToRef(zeroEvt)
+	if ref == nil || ref.MessageTimestamp <= 0 {
+		t.Fatalf("expected positive fallback timestamp for zero event timestamp, got %+v", ref)
+	}
 }
 
 func TestResetSessionRemovesSQLiteSidecarsAndPreservesHygiene(t *testing.T) {

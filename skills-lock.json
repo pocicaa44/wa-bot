@@ -1,0 +1,145 @@
+{
+  "skills": {
+    "go-code-review": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "6d938b026fe5b8af568923c99d9b9e9fa500b678cfef9bef6ab0219e53dc9b7f",
+      "skillPath": "skills/go-code-review/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-concurrency": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "ac07c7b67a44683b1c7e46616141e46d8c14fa02e14ff3e40634f1b73011b1f1",
+      "skillPath": "skills/go-concurrency/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-context": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "d7f282d409a607606ed1003b19a270a279d81dec699ed070881965eb0f93bc8a",
+      "skillPath": "skills/go-context/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-control-flow": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "c50f09ec670cbdcadc55cfbeea5fc70bc7a259fae1321dcb934705d4898af6eb",
+      "skillPath": "skills/go-control-flow/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-data-structures": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "01e0c2e59d5b68d63990b26ed85387d834263530912d53bcebe018ffae6903f4",
+      "skillPath": "skills/go-data-structures/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-declarations": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "b0a766667dd5ea4d415cff8df034bd20a5b7c818f41d3cf9f9d66a589af5b74a",
+      "skillPath": "skills/go-declarations/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-defensive": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "d74016849726fd202b653b465d141d64cd49c640eec91a809c05dc42abdcee4e",
+      "skillPath": "skills/go-defensive/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-documentation": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "7314b3d178907d6cec9c77a77754b9b2b88a50e5ef90ff5401fa0d8019f4c19e",
+      "skillPath": "skills/go-documentation/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-error-handling": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "6b3cf62eb6e8f4a396c400751f87b0ae5738d4487ba18460d32821d7852cfdbc",
+      "skillPath": "skills/go-error-handling/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-functional-options": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "bc7b76aa0efbf0638b4f4d7eb84db3574b7cb0c19e1fdcab4b609e81ebf02774",
+      "skillPath": "skills/go-functional-options/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-functions": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "c180749280299808d09241ebeb7e8bf4806405022f3d8c628277e56984d137f3",
+      "skillPath": "skills/go-functions/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-generics": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "071acf8584968b5bbb5398850a8f747012561f49a6ca45a877f60d3a481ce0a5",
+      "skillPath": "skills/go-generics/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-interfaces": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "e86214042e30efc1f9846480b7d7efac18cec439c9459d17952e2e2704627964",
+      "skillPath": "skills/go-interfaces/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-linting": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "5b89d0d041477973a4a31c916e705459af68d0c55000b47b5709be6fa53b4450",
+      "skillPath": "skills/go-linting/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-logging": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "95b8ed7c0a90907c9033ad3fbd0379af3832f2a66c2f1eb451de827c092df04f",
+      "skillPath": "skills/go-logging/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-naming": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "8d6f4a872e1e6f367072dde31e87abe9e5ef04384bdc6e6e3817402b8d2458fa",
+      "skillPath": "skills/go-naming/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-packages": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "59584392b145337955c2e3d12d8f36d8d454657225d0eddefff212a6d9273f95",
+      "skillPath": "skills/go-packages/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-performance": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "d3e1e37a650b54ddfdd5a301ad6144d4b424c88c1cd530346b03706a99bd47fd",
+      "skillPath": "skills/go-performance/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-style-core": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "8941ea48f2abd35087d203afa51763d897a2c686906d84b5c3ce67423e8134c8",
+      "skillPath": "skills/go-style-core/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    },
+    "go-testing": {
+      "commit": "91f0c2eef559a3168f9d3c38f5f99936d472b508",
+      "computedHash": "590121554b4338b2721ba095da86de2bd773567bc9761234c1af9f9306a472ce",
+      "skillPath": "skills/go-testing/SKILL.md",
+      "source": "cxuu/golang-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

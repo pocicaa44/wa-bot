@@ -275,9 +275,11 @@ func (a *App) Start() error {
 			return err
 		}
 		a.monitor.Start(a.ctx)
+		a.hygiene.StartCleanupScheduler(a.ctx)
 		return nil
 	}
 	a.monitor.Start(a.ctx)
+	a.hygiene.StartCleanupScheduler(a.ctx)
 	if err := a.client.Connect(); err != nil {
 		return fmt.Errorf("connect whatsapp client: %w", err)
 	}
@@ -329,8 +331,10 @@ func (a *App) onEvent(rawEvt any) {
 		a.hygiene.StartCleanupScheduler(a.ctx)
 
 	case *events.Disconnected:
-		a.hygiene.CancelAppStateSync()
-		a.hygiene.StopCleanupScheduler()
+		// whatsmeow dispatches Disconnected asynchronously; guard against cancelling a newer active reconnect.
+		if a.client == nil || !a.client.IsConnected() {
+			a.hygiene.CancelAppStateSync()
+		}
 		log.Printf("Connection closed. Auto-reconnect enabled.")
 
 	case *events.LoggedOut:
@@ -360,12 +364,12 @@ func (a *App) onEvent(rawEvt any) {
 		if evt.Info.IsFromMe {
 			if evt.Message.GetProtocolMessage() == nil && evt.Message.GetSenderKeyDistributionMessage() == nil {
 				if ref := incomingEventToRef(evt); ref != nil {
-					a.hygiene.Store().RecordOutgoing(chat.String(), ref)
+					a.hygiene.Store().RecordOutgoing(chat.ToNonAD().String(), ref)
 				}
 			}
 			return
 		}
-		a.scheduler.Enqueue(chat.String(), evt)
+		a.scheduler.Enqueue(chat.ToNonAD().String(), evt)
 	}
 }
 
@@ -388,6 +392,10 @@ type waClientAdapter struct {
 	builder    *SoundStickerBuilder
 	cfg        config.Config
 	appStateMu sync.Mutex
+}
+
+func (w *waClientAdapter) IsConnected() bool {
+	return w.client != nil && w.client.IsConnected() && w.client.IsLoggedIn()
 }
 
 func (w *waClientAdapter) HasAppStateKey(ctx context.Context) (bool, error) {
@@ -672,7 +680,7 @@ func sentRespToRef(chat types.JID, resp whatsmeow.SendResponse) *hygiene.Message
 	}
 	return &hygiene.MessageRef{
 		Key: hygiene.MessageKeyRef{
-			RemoteJID: chat.String(),
+			RemoteJID: chat.ToNonAD().String(),
 			ID:        resp.ID,
 			FromMe:    true,
 		},

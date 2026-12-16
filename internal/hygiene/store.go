@@ -11,7 +11,10 @@ import (
 	"whatsapp-sticker-bot/internal/config"
 )
 
-const saveDebounce = time.Second
+const (
+	saveDebounce             = time.Second
+	maxStoredMessagesPerChat = 5000
+)
 
 type MessageKeyRef struct {
 	RemoteJID   string `json:"remoteJid"`
@@ -26,12 +29,13 @@ type MessageRef struct {
 }
 
 type ChatEntry struct {
-	FirstSeen     int64       `json:"firstSeen"`
-	LastActivity  int64       `json:"lastActivity"`
-	LastClearedAt int64       `json:"lastClearedAt"`
-	Archived      bool        `json:"archived"`
-	Deleted       bool        `json:"deleted,omitempty"`
-	LastMessage   *MessageRef `json:"lastMessage"`
+	FirstSeen     int64         `json:"firstSeen"`
+	LastActivity  int64         `json:"lastActivity"`
+	LastClearedAt int64         `json:"lastClearedAt"`
+	Archived      bool          `json:"archived"`
+	Deleted       bool          `json:"deleted,omitempty"`
+	LastMessage   *MessageRef   `json:"lastMessage"`
+	Messages      []*MessageRef `json:"messages,omitempty"`
 }
 
 func IsExcludedJID(jid string) bool {
@@ -136,7 +140,92 @@ func normalizeEntry(raw json.RawMessage, nowMs int64) *ChatEntry {
 	if entry.LastActivity == 0 {
 		entry.LastActivity = entry.FirstSeen
 	}
+	fallbackSec := entry.LastActivity / 1000
+	if entry.LastMessage != nil {
+		entry.LastMessage = cloneMessageRef(entry.LastMessage)
+		if entry.LastMessage.Key.ID == "" {
+			entry.LastMessage = nil
+		} else if entry.LastMessage.MessageTimestamp <= 0 {
+			entry.LastMessage.MessageTimestamp = fallbackSec
+		}
+	}
+	if len(entry.Messages) > 0 {
+		normalized := make([]*MessageRef, 0, len(entry.Messages))
+		for _, m := range entry.Messages {
+			if m == nil || m.Key.ID == "" {
+				continue
+			}
+			cp := cloneMessageRef(m)
+			if cp.MessageTimestamp <= 0 {
+				cp.MessageTimestamp = fallbackSec
+			}
+			normalized = upsertMessageRef(normalized, cp)
+		}
+		entry.Messages = normalized
+	} else if !entry.Deleted && entry.LastMessage != nil {
+		entry.Messages = []*MessageRef{cloneMessageRef(entry.LastMessage)}
+	}
 	return &entry
+}
+
+func cloneMessageRef(ref *MessageRef) *MessageRef {
+	if ref == nil {
+		return nil
+	}
+	cp := *ref
+	return &cp
+}
+
+func cloneChatEntry(entry *ChatEntry) ChatEntry {
+	cp := *entry
+	cp.LastMessage = cloneMessageRef(entry.LastMessage)
+	if len(entry.Messages) > 0 {
+		cp.Messages = make([]*MessageRef, len(entry.Messages))
+		for i, m := range entry.Messages {
+			cp.Messages[i] = cloneMessageRef(m)
+		}
+	}
+	return cp
+}
+
+func messageRefLookupKey(ref *MessageRef) string {
+	if ref == nil {
+		return ""
+	}
+	if ref.Key.FromMe {
+		return "1|" + ref.Key.ID
+	}
+	return "0|" + ref.Key.ID
+}
+
+func upsertMessageRef(msgs []*MessageRef, ref *MessageRef) []*MessageRef {
+	if ref == nil || ref.Key.ID == "" {
+		return msgs
+	}
+	for _, existing := range msgs {
+		if existing != nil && existing.Key.ID == ref.Key.ID && existing.Key.FromMe == ref.Key.FromMe {
+			if ref.MessageTimestamp > 0 {
+				existing.MessageTimestamp = ref.MessageTimestamp
+			}
+			if ref.Key.RemoteJID != "" {
+				existing.Key.RemoteJID = ref.Key.RemoteJID
+			}
+			if ref.Key.Participant != "" {
+				existing.Key.Participant = ref.Key.Participant
+			}
+			return msgs
+		}
+	}
+	msgs = append(msgs, cloneMessageRef(ref))
+	if len(msgs) > maxStoredMessagesPerChat {
+		excess := len(msgs) - maxStoredMessagesPerChat
+		copy(msgs, msgs[excess:])
+		for i := len(msgs) - excess; i < len(msgs); i++ {
+			msgs[i] = nil
+		}
+		msgs = msgs[:maxStoredMessagesPerChat]
+	}
+	return msgs
 }
 
 func (s *Store) RecordIncoming(jid string, ref *MessageRef) bool {
@@ -145,22 +234,33 @@ func (s *Store) RecordIncoming(jid string, ref *MessageRef) bool {
 	}
 
 	nowMs := s.nowFn().UnixMilli()
+	cp := cloneMessageRef(ref)
+	if cp != nil && cp.Key.ID != "" && cp.MessageTimestamp <= 0 {
+		cp.MessageTimestamp = nowMs / 1000
+	}
+
 	s.mu.Lock()
 	existing, ok := s.entries[jid]
 	if ok {
 		existing.LastActivity = nowMs
 		existing.Deleted = false
-		if ref != nil {
-			existing.LastMessage = ref
+		if cp != nil && cp.Key.ID != "" {
+			existing.LastMessage = cp
+			existing.Messages = upsertMessageRef(existing.Messages, cp)
 		}
 	} else {
+		var msgs []*MessageRef
+		if cp != nil && cp.Key.ID != "" {
+			msgs = []*MessageRef{cloneMessageRef(cp)}
+		}
 		s.entries[jid] = &ChatEntry{
 			FirstSeen:     nowMs,
 			LastActivity:  nowMs,
 			LastClearedAt: 0,
 			Archived:      false,
 			Deleted:       false,
-			LastMessage:   ref,
+			LastMessage:   cp,
+			Messages:      msgs,
 		}
 	}
 	needsArchive := !s.entries[jid].Archived
@@ -175,13 +275,29 @@ func (s *Store) RecordOutgoing(jid string, ref *MessageRef) {
 	}
 
 	nowMs := s.nowFn().UnixMilli()
+	cp := cloneMessageRef(ref)
+	if cp.MessageTimestamp <= 0 {
+		cp.MessageTimestamp = nowMs / 1000
+	}
+
 	s.mu.Lock()
 	if existing, ok := s.entries[jid]; ok {
 		existing.LastActivity = nowMs
 		existing.Deleted = false
-		existing.LastMessage = ref
-		s.scheduleSaveLocked()
+		existing.LastMessage = cp
+		existing.Messages = upsertMessageRef(existing.Messages, cp)
+	} else {
+		s.entries[jid] = &ChatEntry{
+			FirstSeen:     nowMs,
+			LastActivity:  nowMs,
+			LastClearedAt: 0,
+			Archived:      false,
+			Deleted:       false,
+			LastMessage:   cp,
+			Messages:      []*MessageRef{cloneMessageRef(cp)},
+		}
 	}
+	s.scheduleSaveLocked()
 	s.mu.Unlock()
 }
 
@@ -203,6 +319,53 @@ func (s *Store) MarkCleared(jid string, clearedAtMs int64) {
 	s.mu.Unlock()
 }
 
+// MarkMessagesDeleted removes specific expired messages that were deleted for the bot account,
+// preserving any newer messages (< retention) in the same chat.
+func (s *Store) MarkMessagesDeleted(jid string, deleted []*MessageRef, clearedAtMs int64) {
+	if len(deleted) == 0 {
+		return
+	}
+	removeSet := make(map[string]struct{}, len(deleted))
+	for _, m := range deleted {
+		if key := messageRefLookupKey(m); key != "" {
+			removeSet[key] = struct{}{}
+		}
+	}
+	if len(removeSet) == 0 {
+		return
+	}
+
+	s.mu.Lock()
+	if entry, ok := s.entries[jid]; ok {
+		kept := make([]*MessageRef, 0, len(entry.Messages))
+		for _, m := range entry.Messages {
+			if m == nil {
+				continue
+			}
+			if _, drop := removeSet[messageRefLookupKey(m)]; !drop {
+				kept = append(kept, m)
+			}
+		}
+		if len(kept) == 0 {
+			entry.Messages = nil
+		} else {
+			entry.Messages = kept
+		}
+		entry.LastClearedAt = clearedAtMs
+		if entry.LastMessage != nil {
+			if _, drop := removeSet[messageRefLookupKey(entry.LastMessage)]; drop {
+				if len(kept) > 0 {
+					entry.LastMessage = cloneMessageRef(kept[len(kept)-1])
+				} else {
+					entry.LastMessage = nil
+				}
+			}
+		}
+		s.scheduleSaveLocked()
+	}
+	s.mu.Unlock()
+}
+
 // MarkDeleted records that the bot-side chat thread and history were deleted.
 // Archived is reset to false so a future message from the same user re-archives the reopened chat.
 func (s *Store) MarkDeleted(jid string, clearedAtMs int64) {
@@ -212,6 +375,7 @@ func (s *Store) MarkDeleted(jid string, clearedAtMs int64) {
 		entry.Deleted = true
 		entry.Archived = false
 		entry.LastMessage = nil
+		entry.Messages = nil
 		s.scheduleSaveLocked()
 	}
 	s.mu.Unlock()
@@ -222,12 +386,7 @@ func (s *Store) Snapshot() map[string]ChatEntry {
 	defer s.mu.Unlock()
 	out := make(map[string]ChatEntry, len(s.entries))
 	for jid, entry := range s.entries {
-		cp := *entry
-		if entry.LastMessage != nil {
-			m := *entry.LastMessage
-			cp.LastMessage = &m
-		}
-		out[jid] = cp
+		out[jid] = cloneChatEntry(entry)
 	}
 	return out
 }
@@ -267,12 +426,7 @@ func (s *Store) Flush() error {
 		s.dirty = false
 		snapshot := make(map[string]ChatEntry, len(s.entries))
 		for k, v := range s.entries {
-			cp := *v
-			if v.LastMessage != nil {
-				m := *v.LastMessage
-				cp.LastMessage = &m
-			}
-			snapshot[k] = cp
+			snapshot[k] = cloneChatEntry(v)
 		}
 		s.mu.Unlock()
 

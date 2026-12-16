@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	initialSyncGrace = 8 * time.Second
-	appStateRetryGap = 10 * time.Second
+	initialSyncGrace           = 8 * time.Second
+	appStateRetryGap           = 10 * time.Second
+	keySyncRetryCooldown       = 5 * time.Minute
+	maxDeleteMutationsPerPatch = 50
 )
 
 type AppStateBackend interface {
@@ -34,6 +36,12 @@ type AltJIDResolver interface {
 	ResolveAltJID(ctx context.Context, jid types.JID) (types.JID, bool)
 }
 
+// ConnectionChecker optionally reports whether the underlying transport is currently
+// connected and authenticated so scheduled cleanups skip cleanly while offline.
+type ConnectionChecker interface {
+	IsConnected() bool
+}
+
 type Manager struct {
 	store           *Store
 	backend         AppStateBackend
@@ -45,13 +53,15 @@ type Manager struct {
 	// because whatsmeow.Client.SendAppState is not safe for concurrent updates on the same collection.
 	opMu sync.Mutex
 
-	mu              sync.Mutex
-	pendingArchives map[string]*MessageRef
-	warnedAppState  bool
-	syncSession     int64
-	cleanupCancel   context.CancelFunc
-	nowFn           func() time.Time
-	paceFn          func(ctx context.Context)
+	mu                 sync.Mutex
+	pendingArchives    map[string]*MessageRef
+	warnedAppState     bool
+	syncSession        int64
+	cleanupCancel      context.CancelFunc
+	cleanupParent      context.Context
+	lastKeySyncAttempt time.Time
+	nowFn              func() time.Time
+	paceFn             func(ctx context.Context)
 }
 
 func NewManager(store *Store, backend AppStateBackend, retention, cleanupInterval time.Duration) *Manager {
@@ -95,6 +105,45 @@ func (m *Manager) CancelAppStateSync() {
 	m.mu.Lock()
 	m.syncSession++
 	m.mu.Unlock()
+}
+
+func (m *Manager) isConnected() bool {
+	if m.backend == nil {
+		return false
+	}
+	if checker, ok := m.backend.(ConnectionChecker); ok {
+		return checker.IsConnected()
+	}
+	return true
+}
+
+func (m *Manager) trySyncAppStateKeysLocked(ctx context.Context) bool {
+	if m.backend == nil || !m.isConnected() {
+		return false
+	}
+	now := m.nowFn()
+	m.mu.Lock()
+	if !m.lastKeySyncAttempt.IsZero() && now.Sub(m.lastKeySyncAttempt) < keySyncRetryCooldown {
+		m.mu.Unlock()
+		return false
+	}
+	m.lastKeySyncAttempt = now
+	m.mu.Unlock()
+
+	for _, patchName := range []appstate.WAPatchName{
+		appstate.WAPatchRegularLow,
+		appstate.WAPatchRegularHigh,
+	} {
+		if ctx.Err() != nil {
+			return false
+		}
+		_ = m.backend.FetchAppState(ctx, patchName, false, false)
+	}
+	if m.hasAppStateKey(ctx, true) {
+		m.ResetAppStateWarning()
+		return true
+	}
+	return false
 }
 
 func (m *Manager) hasAppStateKey(ctx context.Context, silent bool) bool {
@@ -389,6 +438,55 @@ func BuildDeleteChatPatch(target types.JID, cutoff time.Time, lastMessageTime ti
 	}
 }
 
+// BuildDeleteMessageForMePatch creates a WhatsApp App State Sync patch using
+// IndexDeleteMessageForMe so each expired message is deleted for the bot account only
+// (with media) without deleting it for the remote user.
+func BuildDeleteMessageForMePatch(target types.JID, altTarget *types.JID, messages []*MessageRef, fallbackTS time.Time) appstate.PatchInfo {
+	mutations := make([]appstate.MutationInfo, 0, len(messages)*2)
+	for _, ref := range messages {
+		if ref == nil || ref.Key.ID == "" {
+			continue
+		}
+		msgTs := ref.MessageTimestamp
+		if msgTs <= 0 && !fallbackTS.IsZero() {
+			msgTs = fallbackTS.Unix()
+		}
+		if msgTs <= 0 {
+			msgTs = time.Now().Unix()
+		}
+		isFromMe := "0"
+		if ref.Key.FromMe {
+			isFromMe = "1"
+		}
+		senderField := "0"
+		if ref.Key.Participant != "" && !ref.Key.FromMe {
+			senderField = ref.Key.Participant
+		}
+
+		mutations = append(mutations, newDeleteForMeMutation(target, ref.Key.ID, isFromMe, senderField, msgTs))
+		if altTarget != nil && !altTarget.IsEmpty() && altTarget.String() != target.String() {
+			mutations = append(mutations, newDeleteForMeMutation(*altTarget, ref.Key.ID, isFromMe, senderField, msgTs))
+		}
+	}
+	return appstate.PatchInfo{
+		Type:      appstate.WAPatchRegularHigh,
+		Mutations: mutations,
+	}
+}
+
+func newDeleteForMeMutation(target types.JID, msgID, isFromMe, senderField string, msgTs int64) appstate.MutationInfo {
+	return appstate.MutationInfo{
+		Index:   []string{appstate.IndexDeleteMessageForMe, target.String(), msgID, isFromMe, senderField},
+		Version: 3,
+		Value: &waSyncAction.SyncActionValue{
+			DeleteMessageForMeAction: &waSyncAction.DeleteMessageForMeAction{
+				DeleteMedia:      proto.Bool(true),
+				MessageTimestamp: proto.Int64(msgTs),
+			},
+		},
+	}
+}
+
 // BuildAutoDeletePatch combines clearChat (starred + media) and deleteChat (deleteMedia=true)
 // in one regular_high patch for target and an optional alternate JID (LID <-> PN) so all
 // bot-side conversation history is deleted without touching the regular user's chat.
@@ -451,15 +549,22 @@ func (m *Manager) ClearExpiredChats(ctx context.Context) int {
 }
 
 func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
-	if !m.hasAppStateKey(ctx, false) {
+	if !m.isConnected() {
 		return 0
+	}
+	if !m.hasAppStateKey(ctx, false) {
+		if !m.trySyncAppStateKeysLocked(ctx) {
+			return 0
+		}
 	}
 
 	nowMs := m.nowFn().UnixMilli()
 	nowSec := nowMs / 1000
 	retentionMs := m.retention.Milliseconds()
 	snap := m.store.Snapshot()
-	cleared := 0
+	affectedChats := 0
+	deletedMsgsTotal := 0
+	deletedChatsTotal := 0
 
 	var altResolver AltJIDResolver
 	if r, ok := m.backend.(AltJIDResolver); ok {
@@ -470,33 +575,37 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 		if ctx.Err() != nil {
 			break
 		}
-		if entry.Deleted && entry.LastClearedAt >= entry.LastActivity {
-			continue
-		}
-		if nowMs-entry.LastActivity < retentionMs {
-			continue
-		}
 
 		target, err := types.ParseJID(jidStr)
 		if err != nil {
-			log.Printf("[Hygiene] Gagal clear chat 24h %s: %v", jidStr, err)
+			log.Printf("[Hygiene] Gagal delete chat 24h %s: %v", jidStr, err)
 			continue
 		}
 
-		var lastMsgTime time.Time
-		var msgKey *waCommon.MessageKey
-		if entry.LastMessage != nil && entry.LastMessage.Key.ID != "" {
-			lastMsgTime, msgKey = messageRefToSyncParams(jidStr, entry.LastMessage)
+		var expiredMsgs []*MessageRef
+		var remainingMsgs []*MessageRef
+		for _, msg := range entry.Messages {
+			if msg == nil || msg.Key.ID == "" {
+				continue
+			}
+			msgTsMs := msg.MessageTimestamp * 1000
+			if msg.MessageTimestamp <= 0 {
+				msgTsMs = entry.LastActivity
+			}
+			if nowMs-msgTsMs >= retentionMs {
+				expiredMsgs = append(expiredMsgs, msg)
+			} else {
+				remainingMsgs = append(remainingMsgs, msg)
+			}
 		}
-		cutoffSec := entry.LastActivity / 1000
-		if !lastMsgTime.IsZero() && lastMsgTime.Unix() > cutoffSec {
-			cutoffSec = lastMsgTime.Unix()
+
+		chatInactive := nowMs-entry.LastActivity >= retentionMs
+		chatAlreadyDeleted := entry.Deleted && entry.LastClearedAt >= entry.LastActivity
+		shouldDeleteChat := chatInactive && !chatAlreadyDeleted && len(remainingMsgs) == 0
+
+		if len(expiredMsgs) == 0 && !shouldDeleteChat {
+			continue
 		}
-		// Cover sub-second / reaction timestamp skew while remaining safely ~24h in the past.
-		if cutoffSec+5 <= nowSec {
-			cutoffSec += 5
-		}
-		cutoffTime := time.Unix(cutoffSec, 0)
 
 		var altPtr *types.JID
 		if altResolver != nil {
@@ -505,29 +614,98 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 			}
 		}
 
-		patch := BuildAutoDeletePatch(target, altPtr, cutoffTime, lastMsgTime, msgKey)
-		if err := m.sendAppStateSafe(ctx, patch); err != nil {
-			log.Printf("[Hygiene] Gagal delete chat 24h %s: %v", jidStr, err)
-			continue
+		// Capture last message metadata before per-message deletion prunes entry.LastMessage.
+		var lastMsgTime time.Time
+		var msgKey *waCommon.MessageKey
+		if entry.LastMessage != nil && entry.LastMessage.Key.ID != "" {
+			lastMsgTime, msgKey = messageRefToSyncParams(jidStr, entry.LastMessage)
 		}
 
-		m.store.MarkDeleted(jidStr, nowMs)
-		cleared++
-		m.paceFn(ctx)
+		chatAffected := false
+		msgFailed := false
+		if len(expiredMsgs) > 0 {
+			batchSize := maxDeleteMutationsPerPatch
+			if altPtr != nil {
+				batchSize = maxDeleteMutationsPerPatch / 2
+			}
+			fallbackTS := time.UnixMilli(entry.LastActivity)
+			for start := 0; start < len(expiredMsgs); start += batchSize {
+				if ctx.Err() != nil {
+					msgFailed = true
+					break
+				}
+				end := start + batchSize
+				if end > len(expiredMsgs) {
+					end = len(expiredMsgs)
+				}
+				chunk := expiredMsgs[start:end]
+				patch := BuildDeleteMessageForMePatch(target, altPtr, chunk, fallbackTS)
+				if len(patch.Mutations) == 0 {
+					continue
+				}
+				if err := m.sendAppStateSafe(ctx, patch); err != nil {
+					log.Printf("[Hygiene] Gagal deleteMessageForMe 24h %s (%d pesan): %v", jidStr, len(chunk), err)
+					msgFailed = true
+					break
+				}
+				m.store.MarkMessagesDeleted(jidStr, chunk, nowMs)
+				deletedMsgsTotal += len(chunk)
+				chatAffected = true
+				m.paceFn(ctx)
+			}
+		}
+
+		if shouldDeleteChat && !msgFailed && ctx.Err() == nil {
+			cutoffSec := entry.LastActivity / 1000
+			if !lastMsgTime.IsZero() && lastMsgTime.Unix() > cutoffSec {
+				cutoffSec = lastMsgTime.Unix()
+			}
+			// Cover sub-second / reaction timestamp skew while remaining safely ~24h in the past.
+			if cutoffSec+5 <= nowSec {
+				cutoffSec += 5
+			}
+			cutoffTime := time.Unix(cutoffSec, 0)
+
+			patch := BuildAutoDeletePatch(target, altPtr, cutoffTime, lastMsgTime, msgKey)
+			if err := m.sendAppStateSafe(ctx, patch); err != nil {
+				log.Printf("[Hygiene] Gagal delete chat 24h %s: %v", jidStr, err)
+			} else {
+				m.store.MarkDeleted(jidStr, nowMs)
+				deletedChatsTotal++
+				chatAffected = true
+				m.paceFn(ctx)
+			}
+		}
+
+		if chatAffected {
+			affectedChats++
+		}
 	}
 
-	if cleared > 0 {
-		log.Printf("[Hygiene] Deleted %d bot-side chat(s) (>= 24h).", cleared)
+	if deletedMsgsTotal > 0 || deletedChatsTotal > 0 {
+		log.Printf("[Hygiene] Deleted %d bot-side message(s) and %d chat(s) (>= 24h).", deletedMsgsTotal, deletedChatsTotal)
 	}
-	return cleared
+	return affectedChats
 }
 
 func (m *Manager) StartCleanupScheduler(parent context.Context) {
-	m.StopCleanupScheduler()
-	ctx, cancel := context.WithCancel(parent)
+	if parent == nil {
+		parent = context.Background()
+	}
 	m.mu.Lock()
+	if m.cleanupCancel != nil && m.cleanupParent == parent && parent.Err() == nil {
+		m.mu.Unlock()
+		return
+	}
+	prevCancel := m.cleanupCancel
+	ctx, cancel := context.WithCancel(parent)
 	m.cleanupCancel = cancel
+	m.cleanupParent = parent
 	m.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
 
 	interval := m.cleanupInterval
 	if interval <= 0 {
@@ -552,6 +730,7 @@ func (m *Manager) StopCleanupScheduler() {
 	m.mu.Lock()
 	cancel := m.cleanupCancel
 	m.cleanupCancel = nil
+	m.cleanupParent = nil
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
