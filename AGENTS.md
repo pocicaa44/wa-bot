@@ -9,6 +9,7 @@
 - If requirements are ambiguous, pick the most sensible default and state it in one line.
 - Prefer editing existing files over creating new ones. Keep the file count minimal.
 - Every file must earn its place. No abstractions for hypothetical future needs.
+- When needing documentation for libraries, frameworks, or the latest API code examples, always use the `context7` tool first before writing code.
 
 ## Project Overview
 

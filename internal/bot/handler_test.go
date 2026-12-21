@@ -231,16 +231,12 @@ func TestHandlerCommandsAndFiltering(t *testing.T) {
 		t.Fatalf("unexpected /help reply")
 	}
 
-	// Uncaptioned image hint
+	// Non-command image without caption and plain text get no reply
+	beforeTexts := len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("M3", &waE2E.Message{ImageMessage: &waE2E.ImageMessage{}}))
-	if mm.texts[2].text != UncaptionedImageHint {
-		t.Fatalf("unexpected image hint: %q", mm.texts[2].text)
-	}
-
-	// Fallback text
 	h.HandleMessage(ctx, makeDMMessage("M4", &waE2E.Message{Conversation: proto.String("halo")}))
-	if mm.texts[3].text != FallbackMessage {
-		t.Fatalf("unexpected fallback: %q", mm.texts[3].text)
+	if len(mm.texts) != beforeTexts {
+		t.Fatalf("expected no reply for non-command messages, got %+v", mm.texts[beforeTexts:])
 	}
 
 	// .s on image -> unquoted static sticker
@@ -252,7 +248,7 @@ func TestHandlerCommandsAndFiltering(t *testing.T) {
 	}
 
 	// .sv 20 on video -> warning (>15s) + animated quoted sticker
-	beforeTexts := len(mm.texts)
+	beforeTexts = len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("M6", &waE2E.Message{
 		VideoMessage: &waE2E.VideoMessage{Caption: proto.String(".sv 20")},
 	}))
@@ -289,13 +285,13 @@ func TestHandlerCommandsAndFiltering(t *testing.T) {
 		t.Fatalf("unexpected .sv on image reply: %q", mm.texts[beforeTexts].text)
 	}
 
-	// Legacy /sticker falls back to unknown command message
+	// Legacy /sticker is not a command and gets no reply
 	beforeTexts = len(mm.texts)
 	h.HandleMessage(ctx, makeDMMessage("M9", &waE2E.Message{
 		Conversation: proto.String("/sticker"),
 	}))
-	if mm.texts[beforeTexts].text != FallbackMessage {
-		t.Fatalf("expected fallback for legacy /sticker, got %q", mm.texts[beforeTexts].text)
+	if len(mm.texts) != beforeTexts {
+		t.Fatalf("expected no reply for legacy /sticker, got %+v", mm.texts[beforeTexts:])
 	}
 
 	// .s with full arguments forwards parsed options intact (including quoted pack/author)

@@ -42,10 +42,6 @@ const HelpMessage = "*WHATSAPP STICKER BOT*\n" +
 	"• */help* — Tampilkan menu bantuan ini.\n" +
 	"• */status* — Cek status kesiapan bot."
 
-const FallbackMessage = "Maaf saya tidak mengerti, gunakan `/help` untuk melihat bantuan."
-
-const UncaptionedImageHint = "Kirim gambar dengan caption .s untuk membuat stiker, atau gunakan /help untuk melihat bantuan."
-
 type Messenger interface {
 	MarkRead(ctx context.Context, chat, sender types.JID, msgID types.MessageID)
 	SetPresence(ctx context.Context, chat types.JID, state types.ChatPresence)
@@ -206,10 +202,6 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 		h.sendTrackedText(ctx, chat, HelpMessage, evt)
 	case isStatus:
 		h.sendTrackedText(ctx, chat, "ready", evt)
-	case content.GetImageMessage() != nil:
-		h.sendTrackedText(ctx, chat, UncaptionedImageHint, evt)
-	case rawText != "":
-		h.sendTrackedText(ctx, chat, FallbackMessage, evt)
 	}
 }
 
