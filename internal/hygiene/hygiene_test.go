@@ -612,3 +612,99 @@ type dynamicConnBackend struct {
 func (d *dynamicConnBackend) IsConnected() bool {
 	return d.connected.Load()
 }
+
+func TestArchiveResolvesAltJIDSetsSystemTimestampAndRetriesOffline(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seen_jids.json")
+	store := NewStore(dir, path)
+	now := time.Unix(1760000000, 0)
+	store.nowFn = func() time.Time { return now }
+
+	lidJID := "110686206173189@lid"
+	pnJID := types.NewJID("628123456789", types.DefaultUserServer)
+	ref := &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: lidJID, ID: "ARCH1", FromMe: false},
+		MessageTimestamp: now.Unix(),
+	}
+	store.RecordIncoming(lidJID, ref)
+
+	var connected atomic.Bool
+	connected.Store(false)
+	backend := &fakeBackend{
+		hasKey: true,
+		altJIDs: map[string]types.JID{
+			lidJID: pnJID,
+		},
+	}
+	dynBackend := &dynamicConnBackend{fakeBackend: backend, connected: &connected}
+	mgr := NewManager(store, dynBackend, 24*time.Hour, 30*time.Minute)
+	mgr.nowFn = func() time.Time { return now }
+	mgr.paceFn = func(ctx context.Context) {}
+
+	// Offline archive must queue without calling SendAppState or marking archived.
+	mgr.ArchiveChat(context.Background(), lidJID, ref)
+	if len(backend.patches) != 0 {
+		t.Fatalf("expected 0 patches while offline, got %d", len(backend.patches))
+	}
+	if store.Snapshot()[lidJID].Archived {
+		t.Fatal("expected chat not to be marked archived while offline")
+	}
+
+	// Reconnect and flush -> sends archive+unpin for both LID and PN with LastSystemMessageTimestamp.
+	connected.Store(true)
+	mgr.FlushPendingHygiene(context.Background())
+
+	if len(backend.patches) != 1 {
+		t.Fatalf("expected 1 archive patch, got %d", len(backend.patches))
+	}
+	patch := backend.patches[0]
+	if patch.Type != appstate.WAPatchRegularLow || len(patch.Mutations) != 4 {
+		t.Fatalf("expected regular_low patch with 4 mutations (archive+pin for LID and PN), got %+v", patch)
+	}
+	for _, idx := range []int{0, 2} {
+		rng := patch.Mutations[idx].Value.GetArchiveChatAction().GetMessageRange()
+		if rng.GetLastMessageTimestamp() == 0 || rng.GetLastSystemMessageTimestamp() == 0 {
+			t.Fatalf("expected LastMessageTimestamp and LastSystemMessageTimestamp on mutation %d: %+v", idx, rng)
+		}
+	}
+	if patch.Mutations[0].Index[1] != lidJID || patch.Mutations[2].Index[1] != pnJID.String() {
+		t.Fatalf("unexpected archive target JIDs: %s, %s", patch.Mutations[0].Index[1], patch.Mutations[2].Index[1])
+	}
+	if !store.Snapshot()[lidJID].Archived {
+		t.Fatal("expected chat to be marked archived after flush")
+	}
+}
+
+func TestAutoDeleteProceedsWhenDeleteMessageForMeFails(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seen_jids.json")
+	store := NewStore(dir, path)
+	old := time.Unix(1700000000, 0)
+	store.nowFn = func() time.Time { return old }
+
+	jid := "628123456789@s.whatsapp.net"
+	store.RecordIncoming(jid, &MessageRef{
+		Key:              MessageKeyRef{RemoteJID: jid, ID: "STALE_MSG", FromMe: false},
+		MessageTimestamp: old.Unix(),
+	})
+	store.MarkArchived(jid)
+
+	backend := &fakeBackend{
+		hasKey:       true,
+		failNextSend: os.ErrNotExist,
+	}
+	mgr := NewManager(store, backend, 24*time.Hour, 30*time.Minute)
+	mgr.nowFn = func() time.Time { return old.Add(25 * time.Hour) }
+	mgr.paceFn = func(ctx context.Context) {}
+
+	cleared := mgr.ClearExpiredChats(context.Background())
+	if cleared != 1 {
+		t.Fatalf("expected chat delete to proceed even if deleteMessageForMe failed, got cleared=%d", cleared)
+	}
+	if len(backend.patches) != 1 || backend.patches[0].Mutations[0].Index[0] != appstate.IndexClearChat {
+		t.Fatalf("expected clearChat+deleteChat patch after deleteMessageForMe error, got %+v", backend.patches)
+	}
+	if !store.Snapshot()[jid].Deleted {
+		t.Fatal("expected chat to be marked Deleted")
+	}
+}

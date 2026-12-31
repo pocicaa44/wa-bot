@@ -216,6 +216,39 @@ func (m *Manager) sendAppStateSafe(ctx context.Context, patch appstate.PatchInfo
 	return m.backend.SendAppState(ctx, patch)
 }
 
+func (m *Manager) resolveAltJID(ctx context.Context, target types.JID) *types.JID {
+	r, ok := m.backend.(AltJIDResolver)
+	if !ok {
+		return nil
+	}
+	alt, ok := r.ResolveAltJID(ctx, target)
+	if !ok || alt.IsEmpty() || alt.String() == target.String() {
+		return nil
+	}
+	return &alt
+}
+
+// BuildArchiveChatPatch builds a regular_low archive+unpin patch with LastSystemMessageTimestamp
+// populated for target and an optional alternate JID (LID <-> PN).
+func BuildArchiveChatPatch(target types.JID, altTarget *types.JID, lastMessageTime time.Time, lastMessageKey *waCommon.MessageKey) appstate.PatchInfo {
+	cutoff := lastMessageTime
+	if cutoff.IsZero() {
+		cutoff = time.Now()
+	}
+	patch := appstate.BuildArchive(target, true, lastMessageTime, lastMessageKey)
+	if len(patch.Mutations) > 0 && patch.Mutations[0].Value != nil && patch.Mutations[0].Value.ArchiveChatAction != nil {
+		patch.Mutations[0].Value.ArchiveChatAction.MessageRange = newSyncActionMessageRange(cutoff, lastMessageTime, lastMessageKey)
+	}
+	if altTarget != nil && !altTarget.IsEmpty() && altTarget.String() != target.String() {
+		altPatch := appstate.BuildArchive(*altTarget, true, lastMessageTime, nil)
+		if len(altPatch.Mutations) > 0 && altPatch.Mutations[0].Value != nil && altPatch.Mutations[0].Value.ArchiveChatAction != nil {
+			altPatch.Mutations[0].Value.ArchiveChatAction.MessageRange = newSyncActionMessageRange(cutoff, time.Time{}, nil)
+		}
+		patch.Mutations = append(patch.Mutations, altPatch.Mutations...)
+	}
+	return patch
+}
+
 func (m *Manager) ArchiveChat(ctx context.Context, jidStr string, lastMsg *MessageRef) {
 	if IsExcludedJID(jidStr) {
 		return
@@ -229,11 +262,19 @@ func (m *Manager) archiveChatLocked(ctx context.Context, jidStr string, lastMsg 
 	if IsExcludedJID(jidStr) {
 		return
 	}
-	if !m.hasAppStateKey(ctx, false) {
+	if !m.isConnected() {
 		m.mu.Lock()
 		m.pendingArchives[jidStr] = lastMsg
 		m.mu.Unlock()
 		return
+	}
+	if !m.hasAppStateKey(ctx, false) {
+		if !m.trySyncAppStateKeysLocked(ctx) {
+			m.mu.Lock()
+			m.pendingArchives[jidStr] = lastMsg
+			m.mu.Unlock()
+			return
+		}
 	}
 
 	target, err := types.ParseJID(jidStr)
@@ -242,10 +283,14 @@ func (m *Manager) archiveChatLocked(ctx context.Context, jidStr string, lastMsg 
 		return
 	}
 
+	altPtr := m.resolveAltJID(ctx, target)
 	ts, msgKey := messageRefToSyncParams(jidStr, lastMsg)
-	patch := appstate.BuildArchive(target, true, ts, msgKey)
+	patch := BuildArchiveChatPatch(target, altPtr, ts, msgKey)
 	if err := m.sendAppStateSafe(ctx, patch); err != nil {
 		log.Printf("[Hygiene] Gagal arsip chat %s: %v", jidStr, err)
+		m.mu.Lock()
+		m.pendingArchives[jidStr] = lastMsg
+		m.mu.Unlock()
 		return
 	}
 	m.store.MarkArchived(jidStr)
@@ -255,8 +300,13 @@ func (m *Manager) FlushPendingHygiene(ctx context.Context) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
-	if !m.hasAppStateKey(ctx, true) {
+	if !m.isConnected() {
 		return
+	}
+	if !m.hasAppStateKey(ctx, true) {
+		if !m.trySyncAppStateKeysLocked(ctx) {
+			return
+		}
 	}
 
 	m.flushPendingArchivesLocked(ctx)
@@ -566,11 +616,6 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 	deletedMsgsTotal := 0
 	deletedChatsTotal := 0
 
-	var altResolver AltJIDResolver
-	if r, ok := m.backend.(AltJIDResolver); ok {
-		altResolver = r
-	}
-
 	for jidStr, entry := range snap {
 		if ctx.Err() != nil {
 			break
@@ -607,12 +652,7 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 			continue
 		}
 
-		var altPtr *types.JID
-		if altResolver != nil {
-			if alt, ok := altResolver.ResolveAltJID(ctx, target); ok && !alt.IsEmpty() && alt.String() != target.String() {
-				altPtr = &alt
-			}
-		}
+		altPtr := m.resolveAltJID(ctx, target)
 
 		// Capture last message metadata before per-message deletion prunes entry.LastMessage.
 		var lastMsgTime time.Time
@@ -622,7 +662,6 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 		}
 
 		chatAffected := false
-		msgFailed := false
 		if len(expiredMsgs) > 0 {
 			batchSize := maxDeleteMutationsPerPatch
 			if altPtr != nil {
@@ -631,7 +670,6 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 			fallbackTS := time.UnixMilli(entry.LastActivity)
 			for start := 0; start < len(expiredMsgs); start += batchSize {
 				if ctx.Err() != nil {
-					msgFailed = true
 					break
 				}
 				end := start + batchSize
@@ -645,7 +683,6 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 				}
 				if err := m.sendAppStateSafe(ctx, patch); err != nil {
 					log.Printf("[Hygiene] Gagal deleteMessageForMe 24h %s (%d pesan): %v", jidStr, len(chunk), err)
-					msgFailed = true
 					break
 				}
 				m.store.MarkMessagesDeleted(jidStr, chunk, nowMs)
@@ -655,7 +692,7 @@ func (m *Manager) clearExpiredChatsLocked(ctx context.Context) int {
 			}
 		}
 
-		if shouldDeleteChat && !msgFailed && ctx.Err() == nil {
+		if shouldDeleteChat && ctx.Err() == nil && m.isConnected() {
 			cutoffSec := entry.LastActivity / 1000
 			if !lastMsgTime.IsZero() && lastMsgTime.Unix() > cutoffSec {
 				cutoffSec = lastMsgTime.Unix()
@@ -720,7 +757,7 @@ func (m *Manager) StartCleanupScheduler(parent context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				m.ClearExpiredChats(ctx)
+				m.FlushPendingHygiene(ctx)
 			}
 		}
 	}()
