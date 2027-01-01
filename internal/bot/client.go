@@ -313,7 +313,9 @@ func (a *App) Shutdown() {
 	a.monitor.LogNow()
 	a.monitor.Stop()
 
-	a.client.Disconnect()
+	if a.client != nil && a.client.IsConnected() {
+		a.client.Disconnect()
+	}
 	a.handler.Close()
 	if err := a.hygiene.Flush(); err != nil {
 		log.Printf("[Hygiene] Gagal menyimpan state saat shutdown: %v", err)
@@ -341,7 +343,9 @@ func (a *App) onEvent(rawEvt any) {
 	case *events.LoggedOut:
 		if a.client != nil {
 			a.client.EnableAutoReconnect = false
-			a.client.Disconnect()
+			if a.client.IsConnected() {
+				a.client.Disconnect()
+			}
 		}
 		a.hygiene.CancelAppStateSync()
 		a.hygiene.StopCleanupScheduler()
@@ -350,7 +354,9 @@ func (a *App) onEvent(rawEvt any) {
 	case *events.StreamReplaced:
 		if a.client != nil {
 			a.client.EnableAutoReconnect = false
-			a.client.Disconnect()
+			if a.client.IsConnected() {
+				a.client.Disconnect()
+			}
 		}
 		a.hygiene.CancelAppStateSync()
 		a.hygiene.StopCleanupScheduler()

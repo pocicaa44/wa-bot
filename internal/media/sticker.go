@@ -414,7 +414,12 @@ func (p *Processor) ConvertToVideoStickerWithOptions(ctx context.Context, inputP
 		}
 
 		const failMsg = "Gagal membuat stiker video. Coba video lain."
-		attempts := buildVideoQualityLadder(opts.FPS, opts.Quality)
+		startFPS, startQ := opts.FPS, opts.Quality
+		if opts.Duration > 6 {
+			startFPS = min(startFPS, 12)
+			startQ = min(startQ, 60)
+		}
+		attempts := buildVideoQualityLadder(startFPS, startQ)
 
 		var size int64
 		for _, att := range attempts {
@@ -485,17 +490,14 @@ type videoPassCfg struct {
 	qv  int
 }
 
-// buildVideoQualityLadder steps quality down gradually before reducing FPS,
-// never exceeding the user-specified fps or q ceilings.
+// buildVideoQualityLadder steps down in 3-4 measured passes to avoid slow 7-pass retries
+// while never exceeding the user-specified fps or q ceilings.
 func buildVideoQualityLadder(userFPS, userQ int) []videoPassCfg {
 	attempts := []videoPassCfg{{fps: userFPS, qv: userQ}}
 	candidates := []videoPassCfg{
-		{fps: userFPS, qv: min(userQ, 64)},
-		{fps: userFPS, qv: min(userQ, 56)},
-		{fps: userFPS, qv: min(userQ, 48)},
-		{fps: min(userFPS, 12), qv: min(userQ, 45)},
+		{fps: min(userFPS, 12), qv: min(userQ, 55)},
 		{fps: min(userFPS, 10), qv: min(userQ, 38)},
-		{fps: min(userFPS, 8), qv: min(userQ, 30)},
+		{fps: min(userFPS, 8), qv: min(userQ, 28)},
 	}
 	for _, cand := range candidates {
 		prev := attempts[len(attempts)-1]
@@ -545,7 +547,7 @@ func (p *Processor) encodeAnimatedWebP(ctx context.Context, inputPath, outputPat
 			"-vf", scaleFilter,
 			"-c:v", encoder,
 			"-lossless", "0",
-			"-compression_level", "4",
+			"-compression_level", "2",
 			"-preset", "default",
 			"-q:v", strconv.Itoa(qv),
 			"-loop", "0",

@@ -437,7 +437,7 @@ func (p *Processor) ProcessVideoToSoundStickerWithOptions(ctx context.Context, v
 			"-vf", scaleFilter,
 			"-c:v", "libwebp_anim",
 			"-lossless", "0",
-			"-compression_level", "4",
+			"-compression_level", "2",
 			"-preset", "default",
 			"-q:v", "70",
 			"-loop", "0",
@@ -814,12 +814,9 @@ func (p *Processor) finalizeVideoWebPUnderLimit(ctx context.Context, videoPath s
 	durStr := strconv.FormatFloat(targetDur, 'f', 3, 64)
 	presets := [][3]int{
 		{512, 15, 60},
-		{512, 12, 52},
 		{512, 12, 42},
-		{512, 10, 35},
-		{512, 8, 28},
+		{512, 10, 30},
 		{384, 8, 25},
-		{256, 8, 20},
 	}
 
 	for _, pr := range presets {
@@ -836,7 +833,7 @@ func (p *Processor) finalizeVideoWebPUnderLimit(ctx context.Context, videoPath s
 			"-vf", vf,
 			"-c:v", "libwebp_anim",
 			"-lossless", "0",
-			"-compression_level", "4",
+			"-compression_level", "2",
 			"-preset", "default",
 			"-q:v", strconv.Itoa(q),
 			"-loop", "0",

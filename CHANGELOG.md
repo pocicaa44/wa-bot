@@ -4,6 +4,18 @@ All notable changes to `whatsapp-sticker-bot` are documented in this file.
 
 ## [Unreleased] - 2027-01-01
 
+### Fixed
+- **WebSocket Close EOF Guard (`internal/bot/client.go`):** guarded `client.Disconnect()` with `client.IsConnected()` in `Shutdown()`, `LoggedOut`, and `StreamReplaced` handlers to avoid unnecessary close frames and EOF warnings on already-closed sockets.
+
+### Changed
+- **Faster Video Sticker Encoding (`.sv` & `.sa`, <= 500 KB):**
+  - `internal/media/sticker.go` & `internal/media/soundsticker.go`: lowered `libwebp_anim`/`libwebp` `-compression_level` from `4` to `2` (keeping `lanczos`, `yuv420p`/`yuva420p`, and `-preset default`).
+  - Trimmed `buildVideoQualityLadder` to 4 measured passes (`(fps,q) -> (12,55) -> (10,38) -> (8,28)`), capping initial `fps=12, q=60` when `dur > 6s`.
+  - Trimmed `finalizeVideoWebPUnderLimit` presets in `soundsticker.go` to 4 steps (`512/15/60`, `512/12/42`, `512/10/30`, `384/8/25`).
+  - Updated `TestVideoScaleFilterAndQualityLadder` in `internal/media/sticker_test.go`.
+
+## [aec4d0b] - 2027-01-01
+
 ### Added
 - `OPTIMIZATION.md` and `implementation-plan.md` documenting anti-ban hardening, FFmpeg video sticker quality improvements, and pure-Go environment standardization.
 - `MESSAGE_SEND_JITTER_MS` (default `500` ms) in `internal/config/config.go` and `.env.example` for randomized outbox send pacing using `crypto/rand`.

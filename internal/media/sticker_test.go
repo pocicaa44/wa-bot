@@ -230,8 +230,8 @@ func TestVideoScaleFilterAndQualityLadder(t *testing.T) {
 	}
 
 	ladder := buildVideoQualityLadder(15, 72)
-	if len(ladder) < 5 || ladder[0].fps != 15 || ladder[0].qv != 72 || ladder[1].fps != 15 || ladder[1].qv != 64 {
-		t.Fatalf("expected gradual q step-down before fps drop, got %+v", ladder)
+	if len(ladder) != 4 || ladder[0].fps != 15 || ladder[0].qv != 72 || ladder[1].fps != 12 || ladder[1].qv != 55 {
+		t.Fatalf("expected 4-step fast ladder, got %+v", ladder)
 	}
 
 	capped := buildVideoQualityLadder(10, 40)
