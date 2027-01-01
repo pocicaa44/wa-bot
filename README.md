@@ -53,7 +53,7 @@ To unlink and clear the session without immediately re-pairing (exit after reset
   - `nobg=1|true|on` (default: `0`; uses `REMBG_API_URL`/`REMBG_PATH` if configured, else built-in lightweight remover)
   - `flip=h|v`, `rot=90|180|270`, `q=1-100` (default: `90`)
 - `.sv [args]` — Animated WebP sticker from a video/GIF (<= 500 KB).
-  - `start=<sec|mm:ss>` (default: `0`), `dur=1-15` (default: `5`), `fps=5-24` (default: `15`), `fit=crop|full` (default: `crop`), `speed=0.5-3` (default: `1`), `q=1-100` (default: `50`)
+  - `start=<sec|mm:ss>` (default: `0`), `dur=1-15` (default: `5`), `fps=5-24` (default: `15`), `fit=crop|full` (default: `crop`), `speed=0.5-3` (default: `1`), `q=1-100` (default: `72`)
 - `.sa [args]` — WhatsApp Sound Sticker from a video with audio or paired photo + audio/voice note (< 1 MB audio; silent videos fall back to animated stickers).
   - `start=<sec|mm:ss>` (default: `0`), `dur=1-120+` (default: `5`), `vol=0.5-5` (default: `1`), `kb=8-64` (default: `24`), `speed=0.5-2` (default: `1`), `fx=bass|echo|chipmunk|robot` (default: `none`)
 - **Universal EXIF arguments (`.s`, `.sv`, `.sa`):** `pack="Pack Name"` and `author="Author Name"`.
@@ -86,6 +86,7 @@ Configuration can be set via environment variables or a `.env` file in the proje
 | `MAX_CONCURRENT_CHATS` | `4` | Max concurrent per-JID incoming command workers |
 | `INCOMING_QUEUE_MAX_SIZE` | `128` | Bounded incoming message queue capacity |
 | `MESSAGE_SEND_DELAY_MS` | `1500` | Minimum pacing delay (ms) between consecutive outgoing messages (0 ms delay when idle) |
+| `MESSAGE_SEND_JITTER_MS` | `500` | Additional random jitter (ms) added to `MESSAGE_SEND_DELAY_MS` for natural pacing |
 | `MESSAGE_QUEUE_MAX_SIZE` | `100` | Bounded outgoing message queue capacity |
 | `MESSAGE_SEND_WORKERS` | `1` | Outgoing delivery worker count (per-chat FIFO preserved regardless of worker count) |
 | `MESSAGE_MAX_RETRIES` | `3` | Max retry attempts for transient delivery failures (exponential backoff + jitter) |

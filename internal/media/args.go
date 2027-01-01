@@ -26,7 +26,7 @@ type VideoStickerOptions struct {
 	FPS      int     // 5..24 (default 15)
 	Fit      string  // crop (default), full
 	Speed    float64 // 0.5..3.0 (default 1)
-	Quality  int     // 1..100 (default 50)
+	Quality  int     // 1..100 (default 72)
 	Pack     string
 	Author   string
 }
@@ -83,7 +83,7 @@ func DefaultVideoStickerOptions() VideoStickerOptions {
 		FPS:      15,
 		Fit:      "crop",
 		Speed:    1,
-		Quality:  50,
+		Quality:  72,
 	}
 }
 

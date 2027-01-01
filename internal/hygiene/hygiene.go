@@ -74,7 +74,7 @@ func NewManager(store *Store, backend AppStateBackend, retention, cleanupInterva
 		pendingArchives: make(map[string]*MessageRef),
 		nowFn:           time.Now,
 		paceFn: func(ctx context.Context) {
-			delay := time.Duration(200+rand.Intn(201)) * time.Millisecond
+			delay := time.Duration(600+rand.Intn(801)) * time.Millisecond
 			select {
 			case <-ctx.Done():
 			case <-time.After(delay):
@@ -336,9 +336,12 @@ func (m *Manager) flushPendingArchivesLocked(ctx context.Context) {
 	m.pendingArchives = make(map[string]*MessageRef)
 	m.mu.Unlock()
 
-	for _, item := range toArchive {
+	for i, item := range toArchive {
 		if ctx.Err() != nil {
 			return
+		}
+		if i > 0 {
+			m.paceFn(ctx)
 		}
 		m.archiveChatLocked(ctx, item.jid, item.ref)
 	}

@@ -28,6 +28,7 @@ const (
 	DefaultFFmpegThreads              = 2
 	DefaultIncomingQueueMaxSize       = 128
 	DefaultMessageSendDelayMs         = 1500
+	DefaultMessageSendJitterMs        = 500
 	DefaultMessageQueueMaxSize        = 100
 	DefaultMessageSendWorkers         = 1
 	DefaultMessageMaxRetries          = 3
@@ -69,6 +70,7 @@ type Config struct {
 	MaxSoundStickerAudioSize int64
 	PendingMediaTTL          time.Duration
 	MessageSendDelay         time.Duration
+	MessageSendJitter        time.Duration
 	MessageQueueMaxSize      int
 	MessageSendWorkers       int
 	MessageMaxRetries        int
@@ -142,6 +144,7 @@ func Load(rootDir string) Config {
 	maxMediaBytes := int64(maxMediaSizeMB) * 1024 * 1024
 	maxMediaDurationSec := envPositiveInt("MAX_MEDIA_DURATION_SECONDS", DefaultMaxMediaDurationSec)
 	sendDelayMs := envNonNegativeInt("MESSAGE_SEND_DELAY_MS", DefaultMessageSendDelayMs)
+	sendJitterMs := envNonNegativeInt("MESSAGE_SEND_JITTER_MS", DefaultMessageSendJitterMs)
 	resIntervalSec := envPositiveInt("RESOURCE_LOG_INTERVAL_SECONDS", DefaultResourceLogIntervalSeconds)
 
 	return Config{
@@ -176,6 +179,7 @@ func Load(rootDir string) Config {
 		MaxSoundStickerAudioSize: DefaultMaxSoundAudioBytes,
 		PendingMediaTTL:          DefaultPendingMediaTTL,
 		MessageSendDelay:         time.Duration(sendDelayMs) * time.Millisecond,
+		MessageSendJitter:        time.Duration(sendJitterMs) * time.Millisecond,
 		MessageQueueMaxSize:      envPositiveInt("MESSAGE_QUEUE_MAX_SIZE", DefaultMessageQueueMaxSize),
 		MessageSendWorkers:       envPositiveInt("MESSAGE_SEND_WORKERS", DefaultMessageSendWorkers),
 		MessageMaxRetries:        envNonNegativeInt("MESSAGE_MAX_RETRIES", DefaultMessageMaxRetries),

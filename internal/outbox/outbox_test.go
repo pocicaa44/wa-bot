@@ -297,3 +297,46 @@ func TestOutboxOverloadRecoveryAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("expected ErrQueueClosed after shutdown, got %v", err)
 	}
 }
+
+func TestOutboxSendJitterAddsDelayWithinRange(t *testing.T) {
+	delay := 40 * time.Millisecond
+	jitter := 40 * time.Millisecond
+	q := New(Config{
+		Workers:      1,
+		MaxQueueSize: 10,
+		SendDelay:    delay,
+		SendJitter:   jitter,
+		MaxRetries:   0,
+	})
+	defer q.Shutdown(context.Background())
+
+	var times []time.Time
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := q.Enqueue(context.Background(), "jitter@lid", "text", func(ctx context.Context, msgID types.MessageID) (whatsmeow.SendResponse, error) {
+				mu.Lock()
+				times = append(times, time.Now())
+				mu.Unlock()
+				return whatsmeow.SendResponse{ID: msgID}, nil
+			})
+			if err != nil {
+				t.Errorf("send failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(times) != 3 {
+		t.Fatalf("expected 3 sends, got %d", len(times))
+	}
+	for i := 1; i < len(times); i++ {
+		gap := times[i].Sub(times[i-1])
+		if gap < delay-10*time.Millisecond {
+			t.Fatalf("gap %d too short: %s (expected >= %s)", i, gap, delay)
+		}
+	}
+}

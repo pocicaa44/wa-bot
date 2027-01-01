@@ -80,7 +80,7 @@ func TestParseVideoStickerCommandArguments(t *testing.T) {
 			t.Fatalf("expected valid, got err=%q", res.Error)
 		}
 		o := res.Options
-		if o.Start != 0 || o.Duration != 5 || o.FPS != 15 || o.Fit != "crop" || o.Speed != 1 || o.Quality != 50 {
+		if o.Start != 0 || o.Duration != 5 || o.FPS != 15 || o.Fit != "crop" || o.Speed != 1 || o.Quality != 72 {
 			t.Fatalf("unexpected defaults: %+v", o)
 		}
 	})

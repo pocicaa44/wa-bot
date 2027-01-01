@@ -2,55 +2,45 @@
 
 ## Persona & Communication Rules
 
-- Act as a senior backend developer. No fluff, no tutorials, no motivational text.
-- Never explain code that is self-evident. Never add comments unless the logic is non-obvious.
-- No unnecessary prose. If a one-word reply suffices, give one word.
-- Don't ask questions that the code can answer. Read the codebase first, then act.
-- If requirements are ambiguous, pick the most sensible default and state it in one line.
-- Prefer editing existing files over creating new ones. Keep the file count minimal.
-- Every file must earn its place. No abstractions for hypothetical future needs.
-- When needing documentation for libraries, frameworks, or the latest API code examples, always use the `context7` tool first before writing code.
+- Act as a senior Go backend developer. Concise, direct, no fluff.
+- Keep edits minimal and idiomatic. Reuse existing helpers in the repo.
+- Never add comments unless the "why" is non-obvious.
+- Never guess code behavior—read the relevant files first.
 
 ## Project Overview
 
-WhatsApp sticker bot. Private, single-user, zero-cost, always-on.
+Private, single-user, always-on WhatsApp sticker bot optimized for low-resource Linux servers (2 GB RAM).
 
-- **Stack**: Node.js (CommonJS) + `@whiskeysockets/baileys` + `sharp`
-- **Auth**: Baileys multi-file auth state (persisted session, paired via pairing code — no QR)
-- **Core feature**: receive image → resize to 512x512 WebP (contain, transparent bg) → send as sticker
-- **Scope**: personal use only. Ignore rate limiting, multi-user handling, and scaling concerns unless explicitly requested.
+- **Stack:** Go `1.27.4` (`CGO_ENABLED=0`), `go.mau.fi/whatsmeow`, `modernc.org/sqlite`, `google.golang.org/protobuf`, external `ffmpeg` & `ffprobe`.
+- **Scope:** 1-on-1 DM chats only. Groups (`@g.us`), broadcasts (`status@broadcast`, `*@broadcast`), and self-messages are ignored.
+- **Session Store:** SQLite at `auth_info/whatsmeow.db` (never commit, never delete unless `--clean`/`--reset`/`--logout` is passed).
+- **Hygiene State:** Atomic debounced JSON at `data/seen_jids.json` (preserves legacy numeric and `@lid` entries).
 
-## Execution Phases
+## Repository Layout
 
-Work strictly in phases. Do not jump ahead. Wait for the next user prompt before moving to the next phase.
+- `cmd/bot/main.go` — Entry point, CLI flags (`--clean`/`--reset`, `--logout`/`--clean-only`), graceful shutdown.
+- `internal/bot/` — Auth (QR/Pairing), `whatsmeow` client adapter, command handler (`.s`, `.sv`, `.sa`, `/cancel`, `/help`, `/status`), sound sticker builder.
+- `internal/config/` — `.env` and environment variable loader, defaults, stale `tmp/` cleanup.
+- `internal/hygiene/` — `seen_jids.json` store, auto-archive (LID+PN), 24h bot-side `deleteMessageForMe` + `clearChat` + `deleteChat`.
+- `internal/media/` — Argument parser, FFmpeg/FFprobe image/video/sound sticker pipelines, `nobg`, EXIF injection, bounded worker pool.
+- `internal/outbox/` — Centralized outgoing queue: per-chat FIFO, pacing + jitter, dedup, retry/backoff.
+- `internal/ratelimit/` — Sliding-window incoming rate limiter + per-key notice cooldown.
+- `internal/scheduler/` — Bounded per-JID FIFO incoming message scheduler.
+- `internal/monitor/` — Cross-platform RSS/Heap/CPU and queue diagnostics.
 
-### Phase 1 — Structure & Core Files (CURRENT)
+## Constraints & Standards
 
-1. Scaffold the project: `package.json`, `index.js`, `src/` layout, `.gitignore`, `logs/` dir.
-2. Implement `index.js`: Baileys socket with pairing-code auth, auto-reconnect on non-logout disconnects, image-to-sticker handler.
-3. Keep it in as few files as possible. `index.js` alone is acceptable for Phase 1.
-4. Print the pairing code to terminal on first run.
-5. After Phase 1 completes, report only: files created, how to run (`npm install && node index.js`), and the next phase options. Nothing else.
+- Pure Go static binary (`CGO_ENABLED=0`). No Node.js, no TypeScript, no CGO.
+- Keep `MEDIA_WORKERS=1`, bounded queues, strict FFmpeg timeouts, `-threads` capped via `FFMPEG_THREADS`, and guaranteed `tmp/` cleanup.
+- Video stickers (`.sv` & `.sa` visual): 512x512 WebP, <= 500 KB; Sound Sticker audio: OGG/Opus < 1 MB.
+- Anti-ban hygiene: humanized outbox jitter (`MESSAGE_SEND_JITTER_MS`), silent drop on rate limit, paced App State batches, stop auto-reconnect on `LoggedOut` / `StreamReplaced`.
+- No emoji in logs or code comments.
 
-### Phase 2+ — Pending (only on request)
+## Build & Verify
 
-Possible follow-ups: PM2 keep-alive config, video/GIF sticker support, sticker metadata (pack/author name), command handling, logging improvements, deployment to Oracle Free Tier.
-
-Adjustments in later phases must not break the existing session in `auth_info/`.
-
-## Technical Constraints
-
-- Node.js LTS, CommonJS (`require`), no TypeScript, no build step.
-- Sticker output: WebP, 512x512, `fit: 'contain'`, transparent background (`{r:0,g:0,b:0,alpha:0}`), quality ~80.
-- Session directory: `auth_info/`. Never commit it. Never delete it. If it exists on startup, skip pairing.
-- Auto-reconnect on disconnect except `DisconnectReason.loggedOut`.
-- Ignore messages from self (`msg.key.fromMe`).
-- Errors: log to console, send a one-line failure message to the sender. Never crash the process.
-
-## Code Standards
-
-- Minimal dependencies. Only add a package when strictly required.
-- Small, flat, readable functions. No classes, no frameworks, no DI.
-- Config values (phone number, session dir, quality) live in a `config` object at the top of the file or `src/config.js` if reused.
-- No comments unless the "why" is non-obvious.
-- No emoji in code or logs.
+```bash
+go mod tidy
+go vet ./...
+go test ./...
+CGO_ENABLED=0 go build ./cmd/bot
+```

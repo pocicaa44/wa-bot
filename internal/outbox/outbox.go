@@ -64,6 +64,7 @@ type Config struct {
 	Workers      int
 	MaxQueueSize int
 	SendDelay    time.Duration
+	SendJitter   time.Duration
 	MaxRetries   int
 	BaseBackoff  time.Duration
 	MaxBackoff   time.Duration
@@ -151,6 +152,9 @@ func New(cfg Config) *Queue {
 	}
 	if cfg.SendDelay < 0 {
 		cfg.SendDelay = defaultSendDelay
+	}
+	if cfg.SendJitter < 0 {
+		cfg.SendJitter = 0
 	}
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = defaultMaxRetries
@@ -534,7 +538,7 @@ func (q *Queue) waitTurn(ctx context.Context) error {
 	if q.rateLimitUntil.After(slot) {
 		slot = q.rateLimitUntil
 	}
-	q.nextAllowedAt = slot.Add(q.cfg.SendDelay)
+	q.nextAllowedAt = slot.Add(q.cfg.SendDelay + randomJitter(q.cfg.SendJitter))
 	wait := slot.Sub(now)
 	q.paceMu.Unlock()
 
@@ -542,6 +546,17 @@ func (q *Queue) waitTurn(ctx context.Context) error {
 		return nil
 	}
 	return sleepCtx(ctx, wait)
+}
+
+func randomJitter(maxJitter time.Duration) time.Duration {
+	if maxJitter <= 0 {
+		return 0
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(maxJitter)+1))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(n.Int64())
 }
 
 func (q *Queue) applyGlobalCooldown(d time.Duration) {

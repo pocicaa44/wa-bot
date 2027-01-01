@@ -421,15 +421,7 @@ func (p *Processor) ProcessVideoToSoundStickerWithOptions(ctx context.Context, v
 		audDurStr := strconv.FormatFloat(targetDur, 'f', 3, 64)
 		visDurStr := strconv.FormatFloat(visDur, 'f', 3, 64)
 		size := p.cfg.StickerSize
-		var vfParts []string
-		if opts.Speed != 1.0 {
-			vfParts = append(vfParts, fmt.Sprintf("setpts=PTS/%.4f", opts.Speed))
-		}
-		vfParts = append(vfParts, fmt.Sprintf(
-			"scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=15,format=rgba",
-			size, size, size, size,
-		))
-		scaleFilter := strings.Join(vfParts, ",")
+		scaleFilter := videoScaleFilter(size, 15, "crop", opts.Speed)
 		audioFilter := buildAudioFilter(targetDur, probe.DurationSec > 0, opts)
 
 		// Single decode pass producing animated WebP and normalized 48 kHz mono PCM WAV.
@@ -445,8 +437,9 @@ func (p *Processor) ProcessVideoToSoundStickerWithOptions(ctx context.Context, v
 			"-vf", scaleFilter,
 			"-c:v", "libwebp_anim",
 			"-lossless", "0",
-			"-compression_level", "3",
-			"-q:v", "55",
+			"-compression_level", "4",
+			"-preset", "default",
+			"-q:v", "70",
 			"-loop", "0",
 			"-an",
 			"-map_metadata", "-1",
@@ -820,22 +813,18 @@ func (p *Processor) finalizeVideoWebPUnderLimit(ctx context.Context, videoPath s
 
 	durStr := strconv.FormatFloat(targetDur, 'f', 3, 64)
 	presets := [][3]int{
-		{512, 12, 45},
+		{512, 15, 60},
+		{512, 12, 52},
+		{512, 12, 42},
 		{512, 10, 35},
-		{512, 8, 25},
-		{512, 6, 18},
+		{512, 8, 28},
 		{384, 8, 25},
 		{256, 8, 20},
 	}
 
 	for _, pr := range presets {
 		side, fps, q := pr[0], pr[1], pr[2]
-		var vfParts []string
-		if speed > 0 && speed != 1.0 {
-			vfParts = append(vfParts, fmt.Sprintf("setpts=PTS/%.4f", speed))
-		}
-		vfParts = append(vfParts, fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=rgba", side, side, side, side, fps))
-		vf := strings.Join(vfParts, ",")
+		vf := videoScaleFilter(side, fps, "crop", speed)
 		args := append([]string{"-y", "-hide_banner", "-loglevel", "error"}, p.ffmpegThreadArgs()...)
 		if startSec > 0 {
 			args = append(args, "-ss", formatFFmpegSec(startSec))
@@ -847,7 +836,8 @@ func (p *Processor) finalizeVideoWebPUnderLimit(ctx context.Context, videoPath s
 			"-vf", vf,
 			"-c:v", "libwebp_anim",
 			"-lossless", "0",
-			"-compression_level", "3",
+			"-compression_level", "4",
+			"-preset", "default",
 			"-q:v", strconv.Itoa(q),
 			"-loop", "0",
 			"-map_metadata", "-1",

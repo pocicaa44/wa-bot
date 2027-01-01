@@ -221,6 +221,7 @@ func NewApp(parentCtx context.Context, cfg config.Config, cleanSession bool) (*A
 		Workers:      cfg.MessageSendWorkers,
 		MaxQueueSize: cfg.MessageQueueMaxSize,
 		SendDelay:    cfg.MessageSendDelay,
+		SendJitter:   cfg.MessageSendJitter,
 		MaxRetries:   cfg.MessageMaxRetries,
 		IDGenerator:  client.GenerateMessageID,
 	})
@@ -338,11 +339,19 @@ func (a *App) onEvent(rawEvt any) {
 		log.Printf("Connection closed. Auto-reconnect enabled.")
 
 	case *events.LoggedOut:
+		if a.client != nil {
+			a.client.EnableAutoReconnect = false
+			a.client.Disconnect()
+		}
 		a.hygiene.CancelAppStateSync()
 		a.hygiene.StopCleanupScheduler()
 		log.Printf("Logged out. Perlu pairing ulang (%s). Jalankan dengan --clean atau --reset untuk menautkan ulang.", evt.PermanentDisconnectDescription())
 
 	case *events.StreamReplaced:
+		if a.client != nil {
+			a.client.EnableAutoReconnect = false
+			a.client.Disconnect()
+		}
 		a.hygiene.CancelAppStateSync()
 		a.hygiene.StopCleanupScheduler()
 		log.Printf("Stream replaced by another session. Periksa instance bot lain.")

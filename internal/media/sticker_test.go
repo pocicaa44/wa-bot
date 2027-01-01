@@ -218,3 +218,26 @@ func TestConvertImageAndVideoWithRealFFmpeg(t *testing.T) {
 		t.Fatalf("expected animated sticker in (0, %d] bytes, got size=%d err=%v", config.DefaultMaxAnimatedStickerBytes, advStat.Size(), err)
 	}
 }
+
+func TestVideoScaleFilterAndQualityLadder(t *testing.T) {
+	crop := videoScaleFilter(512, 15, "crop", 1)
+	if !bytes.Contains([]byte(crop), []byte("flags=lanczos+accurate_rnd+full_chroma_int")) || !bytes.Contains([]byte(crop), []byte("format=yuv420p")) {
+		t.Fatalf("unexpected crop filter: %s", crop)
+	}
+	full := videoScaleFilter(512, 12, "full", 1.5)
+	if !bytes.Contains([]byte(full), []byte("flags=lanczos+accurate_rnd+full_chroma_int")) || !bytes.Contains([]byte(full), []byte("format=yuva420p")) || !bytes.Contains([]byte(full), []byte("setpts=PTS/1.5000")) {
+		t.Fatalf("unexpected full filter: %s", full)
+	}
+
+	ladder := buildVideoQualityLadder(15, 72)
+	if len(ladder) < 5 || ladder[0].fps != 15 || ladder[0].qv != 72 || ladder[1].fps != 15 || ladder[1].qv != 64 {
+		t.Fatalf("expected gradual q step-down before fps drop, got %+v", ladder)
+	}
+
+	capped := buildVideoQualityLadder(10, 40)
+	for _, step := range capped {
+		if step.fps > 10 || step.qv > 40 {
+			t.Fatalf("ladder exceeded user cap (fps=10, q=40): %+v", capped)
+		}
+	}
+}

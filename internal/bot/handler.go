@@ -2,9 +2,11 @@ package bot
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"os"
 	"strings"
 	"sync"
@@ -153,7 +155,11 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 		return
 	}
 
-	go h.msg.MarkRead(ctx, chat, evt.Info.Sender, evt.Info.ID)
+	go func() {
+		if sleepJitter(ctx, 150*time.Millisecond, 400*time.Millisecond) {
+			h.msg.MarkRead(ctx, chat, evt.Info.Sender, evt.Info.ID)
+		}
+	}()
 
 	rawText := extractText(content)
 	text := strings.ToLower(strings.TrimSpace(rawText))
@@ -176,6 +182,7 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 
 	if isCommand || isPendingAudioFollowUp || isPendingPhotoFollowUp {
 		go h.msg.SetPresence(ctx, chat, types.ChatPresenceComposing)
+		sleepJitter(ctx, 150*time.Millisecond, 350*time.Millisecond)
 		defer func() {
 			go h.msg.SetPresence(ctx, chat, types.ChatPresencePaused)
 		}()
@@ -202,6 +209,26 @@ func (h *Handler) HandleMessage(ctx context.Context, evt *events.Message) {
 		h.sendTrackedText(ctx, chat, HelpMessage, evt)
 	case isStatus:
 		h.sendTrackedText(ctx, chat, "ready", evt)
+	}
+}
+
+func sleepJitter(ctx context.Context, minD, maxD time.Duration) bool {
+	if maxD <= 0 {
+		return ctx.Err() == nil
+	}
+	d := minD
+	if maxD > minD {
+		if n, err := rand.Int(rand.Reader, big.NewInt(int64(maxD-minD)+1)); err == nil {
+			d += time.Duration(n.Int64())
+		}
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 

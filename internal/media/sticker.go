@@ -395,7 +395,7 @@ func (p *Processor) ConvertToVideoStickerWithOptions(ctx context.Context, inputP
 		opts.Speed = 1
 	}
 	if opts.Quality < 1 || opts.Quality > 100 {
-		opts.Quality = 50
+		opts.Quality = 72
 	}
 
 	maxBytes := p.cfg.MaxAnimatedStickerBytes
@@ -414,21 +414,7 @@ func (p *Processor) ConvertToVideoStickerWithOptions(ctx context.Context, inputP
 		}
 
 		const failMsg = "Gagal membuat stiker video. Coba video lain."
-		type passCfg struct {
-			fps int
-			qv  int
-		}
-		attempts := []passCfg{{fps: opts.FPS, qv: opts.Quality}}
-		candidates := []passCfg{
-			{fps: min(opts.FPS, 10), qv: min(opts.Quality, 35)},
-			{fps: min(opts.FPS, 8), qv: min(opts.Quality, 25)},
-		}
-		for _, cand := range candidates {
-			prev := attempts[len(attempts)-1]
-			if cand.fps < prev.fps || cand.qv < prev.qv {
-				attempts = append(attempts, cand)
-			}
-		}
+		attempts := buildVideoQualityLadder(opts.FPS, opts.Quality)
 
 		var size int64
 		for _, att := range attempts {
@@ -494,28 +480,58 @@ func formatFFmpegSec(sec float64) string {
 	return strconv.FormatFloat(sec, 'f', -1, 64)
 }
 
+type videoPassCfg struct {
+	fps int
+	qv  int
+}
+
+// buildVideoQualityLadder steps quality down gradually before reducing FPS,
+// never exceeding the user-specified fps or q ceilings.
+func buildVideoQualityLadder(userFPS, userQ int) []videoPassCfg {
+	attempts := []videoPassCfg{{fps: userFPS, qv: userQ}}
+	candidates := []videoPassCfg{
+		{fps: userFPS, qv: min(userQ, 64)},
+		{fps: userFPS, qv: min(userQ, 56)},
+		{fps: userFPS, qv: min(userQ, 48)},
+		{fps: min(userFPS, 12), qv: min(userQ, 45)},
+		{fps: min(userFPS, 10), qv: min(userQ, 38)},
+		{fps: min(userFPS, 8), qv: min(userQ, 30)},
+	}
+	for _, cand := range candidates {
+		prev := attempts[len(attempts)-1]
+		if cand.fps < prev.fps || cand.qv < prev.qv {
+			attempts = append(attempts, cand)
+		}
+	}
+	return attempts
+}
+
+func videoScaleFilter(size, fps int, fit string, speed float64) string {
+	var vfParts []string
+	if speed > 0 && speed != 1.0 {
+		vfParts = append(vfParts, fmt.Sprintf("setpts=PTS/%.4f", speed))
+	}
+	if fit == "full" || fit == "contain" {
+		vfParts = append(vfParts, fmt.Sprintf(
+			"scale=%d:%d:force_original_aspect_ratio=decrease:flags=lanczos+accurate_rnd+full_chroma_int,format=yuva420p,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=%d",
+			size, size, size, size, fps,
+		))
+	} else {
+		vfParts = append(vfParts, fmt.Sprintf(
+			"scale=%d:%d:force_original_aspect_ratio=increase:flags=lanczos+accurate_rnd+full_chroma_int,crop=%d:%d,fps=%d,format=yuv420p",
+			size, size, size, size, fps,
+		))
+	}
+	return strings.Join(vfParts, ",")
+}
+
 func (p *Processor) encodeAnimatedWebP(ctx context.Context, inputPath, outputPath string, opts VideoStickerOptions, fps, qv int) error {
 	size := p.cfg.StickerSize
 	if size <= 0 {
 		size = config.DefaultStickerSize
 	}
 
-	var vfParts []string
-	if opts.Speed > 0 && opts.Speed != 1.0 {
-		vfParts = append(vfParts, fmt.Sprintf("setpts=PTS/%.4f", opts.Speed))
-	}
-	if opts.Fit == "full" || opts.Fit == "contain" {
-		vfParts = append(vfParts, fmt.Sprintf(
-			"scale=%d:%d:force_original_aspect_ratio=decrease,format=rgba,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=0x00000000,fps=%d",
-			size, size, size, size, fps,
-		))
-	} else {
-		vfParts = append(vfParts, fmt.Sprintf(
-			"scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,fps=%d,format=rgba",
-			size, size, size, size, fps,
-		))
-	}
-	scaleFilter := strings.Join(vfParts, ",")
+	scaleFilter := videoScaleFilter(size, fps, opts.Fit, opts.Speed)
 	durStr := formatFFmpegSec(opts.Duration)
 
 	buildArgs := func(encoder string) []string {
@@ -529,7 +545,8 @@ func (p *Processor) encodeAnimatedWebP(ctx context.Context, inputPath, outputPat
 			"-vf", scaleFilter,
 			"-c:v", encoder,
 			"-lossless", "0",
-			"-compression_level", "3",
+			"-compression_level", "4",
+			"-preset", "default",
 			"-q:v", strconv.Itoa(qv),
 			"-loop", "0",
 			"-an",
